@@ -7,6 +7,7 @@ import {
   ChevronRight,
   ClipboardList,
   FileSpreadsheet,
+  Globe,
   LayoutDashboard,
   Link2,
   Package,
@@ -260,6 +261,12 @@ export const Sidebar: React.FC = () => {
             id="reports"
             label="Reports"
             icon={<FileSpreadsheet className="w-4 h-4" />}
+            collapsed={sidebarCollapsed}
+          />
+          <NavButton
+            id="rest-explorer"
+            label="REST Explorer"
+            icon={<Globe className="w-4 h-4" />}
             collapsed={sidebarCollapsed}
           />
           <NavButton

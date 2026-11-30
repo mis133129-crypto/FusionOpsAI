@@ -28,7 +28,7 @@ use oracle_oauth::{
     OracleConnectionTestOutcome, OracleDiscoveryOutcome, OracleOAuthManager,
     OracleOAuthStatusSummary,
 };
-use oracle_rest::OracleReadOnlyProbe;
+use oracle_rest::{OracleReadOnlyProbe, OracleRestExecuteOutcome, OracleRestQueryRequest};
 use python_sidecar::{PythonBackendStatus, PythonHealthInfo, PythonSidecarManager};
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, State};
@@ -349,6 +349,25 @@ async fn oracle_connection_test(
     )
 }
 
+#[tauri::command]
+async fn oracle_rest_execute_get(
+    db: State<'_, DbState>,
+    oauth: State<'_, OracleOAuthState>,
+    profile_id: String,
+    request: OracleRestQueryRequest,
+) -> Result<CommandResponse<OracleRestExecuteOutcome>, String> {
+    let manager = Arc::clone(&oauth.0);
+    Ok(
+        match manager
+            .execute_read_only_rest_get(&db, &profile_id, request)
+            .await
+        {
+            Ok(outcome) => CommandResponse::success(outcome),
+            Err(err) => CommandResponse::failure(err),
+        },
+    )
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
@@ -387,6 +406,7 @@ pub fn run() {
             oracle_oauth_status,
             oracle_oauth_disconnect,
             oracle_connection_test,
+            oracle_rest_execute_get,
         ])
         .build(tauri::generate_context!())
         .expect("error while building FusionOps AI desktop application");

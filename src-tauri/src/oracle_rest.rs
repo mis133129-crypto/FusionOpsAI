@@ -215,6 +215,337 @@ pub(crate) async fn execute_read_only_get_request(
     ))
 }
 
+pub const ALLOWED_READ_ONLY_ORACLE_PATHS: &[&str] = &[
+    "/fscmRestApi/resources/latest/describe",
+    "/hcmRestApi/resources/latest/describe",
+    "/fscmRestApi/resources/latest/inventoryOnhandBalances",
+    "/fscmRestApi/resources/latest/itemsV2",
+    "/fscmRestApi/resources/latest/inventoryCompletedTransactions",
+    "/fscmRestApi/resources/latest/purchaseOrders",
+    "/fscmRestApi/resources/latest/purchaseRequisitions",
+    "/fscmRestApi/resources/latest/suppliers",
+    "/fscmRestApi/resources/latest/salesOrdersForOrderHub",
+    "/hcmRestApi/resources/latest/workers",
+    "/hcmRestApi/resources/latest/publicWorkers",
+    "/hcmRestApi/resources/latest/userAccounts",
+];
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OracleRestQueryRequest {
+    pub resource_path: String,
+    pub limit: Option<u32>,
+    pub offset: Option<u32>,
+    pub only_data: Option<bool>,
+    pub fields: Option<String>,
+    pub q: Option<String>,
+    pub metadata_mode: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct OracleRestExecuteOutcome {
+    pub connected: bool,
+    pub http_status: u16,
+    pub resource_path: String,
+    pub request_path_with_query: String,
+    pub response_bytes: usize,
+    pub duration_ms: u64,
+    pub outcome_status: String,
+    pub message: String,
+    pub payload_json: Option<serde_json::Value>,
+}
+
+pub fn validate_allowlisted_resource_path(resource_path: &str) -> Result<&'static str, String> {
+    let trimmed = resource_path.trim();
+    if trimmed.is_empty() {
+        return Err("Oracle REST resource path is required.".to_string());
+    }
+    if trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.contains('%')
+        || trimmed.contains('@')
+        || trimmed.contains("://")
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(
+            "Oracle REST resource path contains disallowed characters or query/traversal tokens."
+                .to_string(),
+        );
+    }
+
+    ALLOWED_READ_ONLY_ORACLE_PATHS
+        .iter()
+        .copied()
+        .find(|&allowed| allowed == trimmed)
+        .ok_or_else(|| {
+            format!(
+                "Resource path '{}' is not in the read-only Oracle REST allowlist.",
+                trimmed
+            )
+        })
+}
+
+pub fn build_allowlisted_rest_url(
+    fusion_base_url: &str,
+    req: &OracleRestQueryRequest,
+) -> Result<(Url, &'static str, String), String> {
+    let parsed_base = Url::parse(fusion_base_url.trim())
+        .map_err(|_| "Fusion Base URL is malformed.".to_string())?;
+    validate_https_oracle_origin(&parsed_base, "Fusion Base URL")?;
+
+    let canonical_path = validate_allowlisted_resource_path(&req.resource_path)?;
+    let base_origin = format!(
+        "https://{}{}",
+        parsed_base
+            .host_str()
+            .ok_or_else(|| "Fusion Base URL is missing host.".to_string())?,
+        parsed_base
+            .port()
+            .map(|p| format!(":{}", p))
+            .unwrap_or_default()
+    );
+
+    let full = format!("{}{}", base_origin, canonical_path);
+    let mut url = Url::parse(&full)
+        .map_err(|_| "Failed to construct allowlisted Oracle REST URL.".to_string())?;
+
+    append_validated_query_params(&mut url, canonical_path, req)?;
+
+    let relative_with_query = match url.query() {
+        Some(q) if !q.is_empty() => format!("{}?{}", url.path(), q),
+        _ => url.path().to_string(),
+    };
+
+    Ok((url, canonical_path, relative_with_query))
+}
+
+fn append_validated_query_params(
+    url: &mut Url,
+    canonical_path: &str,
+    req: &OracleRestQueryRequest,
+) -> Result<(), String> {
+    if canonical_path.ends_with("/describe") {
+        let mode = req
+            .metadata_mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("list");
+        if mode != "list" && mode != "all" {
+            return Err("Invalid metadataMode parameter for /describe endpoint.".to_string());
+        }
+        url.query_pairs_mut().append_pair("metadataMode", mode);
+        return Ok(());
+    }
+
+    let mut pairs: Vec<(&'static str, String)> = Vec::new();
+
+    if let Some(limit) = req.limit {
+        if limit == 0 || limit > 100 {
+            return Err("Pagination limit must be between 1 and 100.".to_string());
+        }
+        pairs.push(("limit", limit.to_string()));
+    }
+
+    if let Some(offset) = req.offset {
+        if offset > 100_000 {
+            return Err("Pagination offset exceeds safe maximum (100000).".to_string());
+        }
+        pairs.push(("offset", offset.to_string()));
+    }
+
+    if let Some(only_data) = req.only_data {
+        pairs.push((
+            "onlyData",
+            if only_data {
+                "true".to_string()
+            } else {
+                "false".to_string()
+            },
+        ));
+    }
+
+    if let Some(fields_raw) = &req.fields {
+        let trimmed = fields_raw.trim();
+        if !trimmed.is_empty() {
+            if trimmed.len() > 256
+                || trimmed.contains("..")
+                || !trimmed
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ','))
+            {
+                return Err(
+                    "Invalid 'fields' query parameter (only alphanumeric, '_', '.', ',' allowed)."
+                        .to_string(),
+                );
+            }
+            pairs.push(("fields", trimmed.to_string()));
+        }
+    }
+
+    if let Some(q_raw) = &req.q {
+        let trimmed = q_raw.trim();
+        if !trimmed.is_empty() {
+            if trimmed.len() > 256 || trimmed.chars().any(|c| c.is_control()) {
+                return Err("Invalid 'q' filter parameter (max 256 printable characters).".to_string());
+            }
+            pairs.push(("q", trimmed.to_string()));
+        }
+    }
+
+    if !pairs.is_empty() {
+        let mut qp = url.query_pairs_mut();
+        for (k, v) in pairs {
+            qp.append_pair(k, &v);
+        }
+    }
+
+    Ok(())
+}
+
+fn redact_unexpected_secret_keys(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut cleaned = serde_json::Map::new();
+            for (k, v) in map {
+                let lower = k.to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "access_token"
+                        | "accesstoken"
+                        | "refresh_token"
+                        | "refreshtoken"
+                        | "id_token"
+                        | "idtoken"
+                        | "client_secret"
+                        | "clientsecret"
+                        | "code_verifier"
+                ) {
+                    continue;
+                }
+                cleaned.insert(k, redact_unexpected_secret_keys(v));
+            }
+            serde_json::Value::Object(cleaned)
+        }
+        serde_json::Value::Array(arr) => serde_json::Value::Array(
+            arr.into_iter()
+                .map(redact_unexpected_secret_keys)
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+pub async fn execute_allowlisted_fusion_get(
+    fusion_base_url: &str,
+    req: &OracleRestQueryRequest,
+    access_token: &str,
+    timeout: Duration,
+) -> Result<OracleRestExecuteOutcome, String> {
+    let (url, canonical_path, request_path_with_query) =
+        build_allowlisted_rest_url(fusion_base_url, req)?;
+    let client = build_secure_http_client(timeout)?;
+    execute_allowlisted_get_with_url(
+        &client,
+        RestMethod::Get,
+        &url,
+        canonical_path,
+        &request_path_with_query,
+        access_token,
+        MAX_REST_RESPONSE_BYTES,
+        false,
+    )
+    .await
+}
+
+pub(crate) async fn execute_allowlisted_get_with_url(
+    client: &reqwest::Client,
+    method: RestMethod,
+    url: &Url,
+    canonical_path: &str,
+    request_path_with_query: &str,
+    access_token: &str,
+    max_response_bytes: usize,
+    allow_http_for_test: bool,
+) -> Result<OracleRestExecuteOutcome, String> {
+    ensure_read_only_method(method)?;
+    let validated_path = validate_allowlisted_resource_path(canonical_path)?;
+
+    if !allow_http_for_test {
+        validate_https_oracle_origin(url, "Oracle REST endpoint")?;
+    } else if url.scheme() != "http" && url.scheme() != "https" {
+        return Err("Unsupported URL scheme for test REST request.".to_string());
+    }
+
+    if access_token.trim().is_empty() {
+        return Err("No OAuth access token is available for this Oracle REST request.".to_string());
+    }
+
+    let started = std::time::Instant::now();
+    let response = client
+        .get(url.clone())
+        .bearer_auth(access_token)
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .map_err(|err| {
+            if err.is_timeout() {
+                "Oracle Fusion REST request timed out.".to_string()
+            } else if err.is_connect() {
+                "Unable to establish TLS/network connection to Oracle Fusion host.".to_string()
+            } else {
+                "Oracle Fusion REST request failed due to a network error.".to_string()
+            }
+        })?;
+
+    let status = response.status();
+    if let Some(content_len) = response.content_length() {
+        if content_len as usize > max_response_bytes {
+            return Err(format!(
+                "Oracle REST response exceeded maximum allowed size ({} bytes).",
+                max_response_bytes
+            ));
+        }
+    }
+
+    let body_bytes = response
+        .bytes()
+        .await
+        .map_err(|_| "Failed reading Oracle Fusion REST response stream.".to_string())?;
+    let duration_ms = started.elapsed().as_millis() as u64;
+
+    if body_bytes.len() > max_response_bytes {
+        return Err(format!(
+            "Oracle REST response exceeded maximum allowed size ({} bytes).",
+            max_response_bytes
+        ));
+    }
+
+    let classified = classify_fusion_http_status(status, request_path_with_query, body_bytes.len());
+    let payload_json = if status.is_success() {
+        let parsed: serde_json::Value = serde_json::from_slice(&body_bytes)
+            .map_err(|_| "Oracle Fusion REST endpoint returned non-JSON payload.".to_string())?;
+        Some(redact_unexpected_secret_keys(parsed))
+    } else {
+        None
+    };
+
+    Ok(OracleRestExecuteOutcome {
+        connected: classified.connected,
+        http_status: classified.http_status,
+        resource_path: validated_path.to_string(),
+        request_path_with_query: request_path_with_query.to_string(),
+        response_bytes: classified.response_bytes,
+        duration_ms,
+        outcome_status: classified.outcome_status,
+        message: classified.message,
+        payload_json,
+    })
+}
+
 pub fn classify_fusion_http_status(
     status: StatusCode,
     probe_path: &str,
@@ -367,6 +698,101 @@ mod tests {
             ok_url.as_str(),
             "https://example-dev2.fa.ocs.oraclecloud.com/hcmRestApi/resources/latest/describe?metadataMode=list"
         );
+    }
+
+    #[test]
+    fn test_allowlist_path_and_query_validation() {
+        assert_eq!(
+            validate_allowlisted_resource_path("/fscmRestApi/resources/latest/purchaseOrders")
+                .unwrap(),
+            "/fscmRestApi/resources/latest/purchaseOrders"
+        );
+        assert_eq!(
+            validate_allowlisted_resource_path("/hcmRestApi/resources/latest/workers").unwrap(),
+            "/hcmRestApi/resources/latest/workers"
+        );
+
+        // Non-allowlisted / traversal / injection attempts rejected
+        assert!(validate_allowlisted_resource_path("/fscmRestApi/resources/latest/invoices").is_err());
+        assert!(validate_allowlisted_resource_path("/fscmRestApi/resources/latest/purchaseOrders?limit=5").is_err());
+        assert!(validate_allowlisted_resource_path("/fscmRestApi/resources/latest/../workers").is_err());
+        assert!(validate_allowlisted_resource_path("https://evil.example.com/workers").is_err());
+
+        let req = OracleRestQueryRequest {
+            resource_path: "/fscmRestApi/resources/latest/purchaseOrders".to_string(),
+            limit: Some(25),
+            offset: Some(50),
+            only_data: Some(true),
+            fields: Some("POHeaderId,OrderNumber,Status".to_string()),
+            q: Some("Status=OPEN".to_string()),
+            metadata_mode: None,
+        };
+        let (built_url, canonical, rel) =
+            build_allowlisted_rest_url("https://example-dev2.fa.ocs.oraclecloud.com", &req).unwrap();
+        assert_eq!(canonical, "/fscmRestApi/resources/latest/purchaseOrders");
+        assert!(built_url.as_str().starts_with("https://example-dev2.fa.ocs.oraclecloud.com/fscmRestApi/resources/latest/purchaseOrders?"));
+        assert!(rel.contains("limit=25"));
+        assert!(rel.contains("offset=50"));
+
+        // Invalid limit / fields rejected
+        let bad_limit = OracleRestQueryRequest {
+            limit: Some(500),
+            ..req.clone()
+        };
+        assert!(build_allowlisted_rest_url("https://example-dev2.fa.ocs.oraclecloud.com", &bad_limit).is_err());
+
+        let bad_fields = OracleRestQueryRequest {
+            fields: Some("OrderNumber;DROP TABLE".to_string()),
+            ..req
+        };
+        assert!(build_allowlisted_rest_url("https://example-dev2.fa.ocs.oraclecloud.com", &bad_fields).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_allowlisted_catalog_get_parses_json_and_blocks_non_get_and_leaks() {
+        let client = build_secure_http_client(Duration::from_millis(250)).unwrap();
+        let body = br#"{"items":[{"POHeaderId":1,"OrderNumber":"PO-1001","access_token":"strip-me"}],"count":1,"hasMore":false,"limit":25,"offset":0}"#;
+        let base = spawn_mock_http_server("HTTP/1.1 200 OK", body, None).await;
+        let url = Url::parse(&format!(
+            "{}/fscmRestApi/resources/latest/purchaseOrders?limit=25&offset=0",
+            base
+        ))
+        .unwrap();
+
+        let outcome = execute_allowlisted_get_with_url(
+            &client,
+            RestMethod::Get,
+            &url,
+            "/fscmRestApi/resources/latest/purchaseOrders",
+            "/fscmRestApi/resources/latest/purchaseOrders?limit=25&offset=0",
+            "test-token",
+            MAX_REST_RESPONSE_BYTES,
+            true,
+        )
+        .await
+        .unwrap();
+
+        assert!(outcome.connected);
+        assert_eq!(outcome.http_status, 200);
+        assert_eq!(outcome.resource_path, "/fscmRestApi/resources/latest/purchaseOrders");
+        let payload = outcome.payload_json.expect("expected parsed JSON payload");
+        let serialized = serde_json::to_string(&payload).unwrap();
+        assert!(serialized.contains("PO-1001"));
+        assert!(!serialized.contains("strip-me"));
+
+        // Non-GET rejected
+        assert!(execute_allowlisted_get_with_url(
+            &client,
+            RestMethod::Post,
+            &url,
+            "/fscmRestApi/resources/latest/purchaseOrders",
+            "/fscmRestApi/resources/latest/purchaseOrders",
+            "test-token",
+            MAX_REST_RESPONSE_BYTES,
+            true,
+        )
+        .await
+        .is_err());
     }
 
     #[tokio::test]

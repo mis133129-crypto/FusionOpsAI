@@ -5,6 +5,7 @@ import { AiAssistantView } from './modules/assistant/AiAssistantView';
 import { AutomationView } from './modules/automation/AutomationView';
 import { ConnectionsView } from './modules/connections/ConnectionsView';
 import { DashboardView } from './modules/dashboard/DashboardView';
+import { OracleRestExplorerView } from './modules/explorer/OracleRestExplorerView';
 import { ActiveLockedUsersView } from './modules/hcm/ActiveLockedUsersView';
 import { WorkforceAnalyticsView } from './modules/hcm/WorkforceAnalyticsView';
 import { ActivityLogsView } from './modules/logs/ActivityLogsView';
@@ -39,6 +40,8 @@ const ActiveRouteView: React.FC = () => {
       return <AiAssistantView />;
     case 'reports':
       return <ReportsView />;
+    case 'rest-explorer':
+      return <OracleRestExplorerView />;
     case 'connections':
       return <ConnectionsView />;
     case 'activity-logs':

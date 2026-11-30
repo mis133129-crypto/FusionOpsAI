@@ -11,6 +11,7 @@ export type NavRouteId =
   | 'automation'
   | 'ai-assistant'
   | 'reports'
+  | 'rest-explorer'
   | 'connections'
   | 'activity-logs'
   | 'settings';
@@ -19,7 +20,7 @@ export interface RouteMeta {
   id: NavRouteId;
   title: string;
   breadcrumb: string[];
-  module: 'Dashboard' | 'SCM' | 'HCM' | 'Automation' | 'AI Assistant' | 'Reports' | 'Connections' | 'Activity Logs' | 'Settings';
+  module: 'Dashboard' | 'SCM' | 'HCM' | 'Automation' | 'AI Assistant' | 'Reports' | 'REST Explorer' | 'Connections' | 'Activity Logs' | 'Settings';
   description: string;
 }
 

@@ -11,7 +11,8 @@ use crate::db::{
     validate_oauth_redirect_uri_input, ConnectionProfileRecord, DbState,
 };
 use crate::oracle_rest::{
-    build_secure_http_client, execute_read_only_fusion_probe, OracleReadOnlyProbe,
+    build_secure_http_client, execute_allowlisted_fusion_get, execute_read_only_fusion_probe,
+    OracleReadOnlyProbe, OracleRestExecuteOutcome, OracleRestQueryRequest,
     DEFAULT_REST_TIMEOUT_SECS,
 };
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -870,6 +871,147 @@ impl OracleOAuthManager {
             response_bytes: Some(outcome.response_bytes),
         })
     }
+
+    pub async fn execute_read_only_rest_get(
+        &self,
+        db_state: &DbState,
+        profile_id: &str,
+        request: OracleRestQueryRequest,
+    ) -> Result<OracleRestExecuteOutcome, String> {
+        let profile = load_profile_from_db(db_state, profile_id)?;
+        if let Err(cfg_err) = validate_profile_for_oauth(&profile) {
+            return Err(cfg_err.message);
+        }
+
+        let mut token = self
+            .credential_store
+            .load_token(&profile.id)?
+            .ok_or_else(|| {
+                "No stored OAuth access token was found for this profile. Authenticate with Oracle first.".to_string()
+            })?;
+
+        let now = unix_now_secs();
+        if token.expires_at_epoch <= now {
+            if let Some(refresh_tok) = token.refresh_token.clone() {
+                if !profile.discovered_token_endpoint.trim().is_empty() {
+                    let expected_host = extract_identity_domain_host(&profile.identity_domain)?;
+                    validate_oauth_endpoint_url(
+                        &profile.discovered_token_endpoint,
+                        &expected_host,
+                        "token_endpoint",
+                        false,
+                    )?;
+                    let client =
+                        build_secure_http_client(Duration::from_secs(OAUTH_HTTP_TIMEOUT_SECS))?;
+                    match refresh_oauth_token(
+                        &client,
+                        &profile.discovered_token_endpoint,
+                        &profile.oauth_client_id,
+                        &refresh_tok,
+                        &profile.oauth_scope,
+                    )
+                    .await
+                    {
+                        Ok(refreshed) => {
+                            self.credential_store.save_token(&profile.id, &refreshed)?;
+                            token = refreshed;
+                        }
+                        Err(err) => {
+                            self.update_session_state(
+                                &profile.id,
+                                Some(OracleConnectionStatus::AuthenticationExpired),
+                                Some(err.clone()),
+                                Some(err.clone()),
+                                None,
+                                None,
+                                Some(epoch_to_iso_utc(unix_now_secs())),
+                            );
+                            return Err(err);
+                        }
+                    }
+                } else {
+                    let msg = "OAuth access token has expired and cannot be refreshed without discovered token endpoint.".to_string();
+                    self.update_session_state(
+                        &profile.id,
+                        Some(OracleConnectionStatus::AuthenticationExpired),
+                        Some(msg.clone()),
+                        Some(msg.clone()),
+                        None,
+                        None,
+                        Some(epoch_to_iso_utc(unix_now_secs())),
+                    );
+                    return Err(msg);
+                }
+            } else {
+                let msg = "OAuth access token has expired (no refresh token was issued). Re-authenticate with Oracle.".to_string();
+                self.update_session_state(
+                    &profile.id,
+                    Some(OracleConnectionStatus::AuthenticationExpired),
+                    Some(msg.clone()),
+                    Some(msg.clone()),
+                    None,
+                    None,
+                    Some(epoch_to_iso_utc(unix_now_secs())),
+                );
+                return Err(msg);
+            }
+        }
+
+        let checked_at = epoch_to_iso_utc(unix_now_secs());
+        let outcome = execute_allowlisted_fusion_get(
+            &profile.base_url,
+            &request,
+            &token.access_token,
+            Duration::from_secs(DEFAULT_REST_TIMEOUT_SECS),
+        )
+        .await
+        .map_err(|err| {
+            self.update_session_state(
+                &profile.id,
+                Some(OracleConnectionStatus::Error),
+                Some(err.clone()),
+                Some(err.clone()),
+                Some(request.resource_path.clone()),
+                None,
+                Some(checked_at.clone()),
+            );
+            err
+        })?;
+
+        if outcome.http_status == 401 {
+            self.update_session_state(
+                &profile.id,
+                Some(OracleConnectionStatus::AuthenticationExpired),
+                Some(outcome.message.clone()),
+                Some(outcome.message.clone()),
+                Some(outcome.request_path_with_query.clone()),
+                Some(outcome.http_status),
+                Some(checked_at),
+            );
+        } else if outcome.http_status == 403 {
+            self.update_session_state(
+                &profile.id,
+                Some(OracleConnectionStatus::AccessDenied),
+                Some(outcome.message.clone()),
+                Some(outcome.message.clone()),
+                Some(outcome.request_path_with_query.clone()),
+                Some(outcome.http_status),
+                Some(checked_at),
+            );
+        } else if outcome.connected {
+            self.update_session_state(
+                &profile.id,
+                Some(OracleConnectionStatus::Connected),
+                Some(outcome.message.clone()),
+                None,
+                Some(outcome.request_path_with_query.clone()),
+                Some(outcome.http_status),
+                Some(checked_at),
+            );
+        }
+
+        Ok(outcome)
+    }
 }
 
 async fn run_loopback_callback_task(
@@ -966,23 +1108,44 @@ async fn run_loopback_callback_task(
                     continue;
                 }
 
-                let callback_outcome = {
-                    let mut flows_guard = match pending_flows.lock() {
-                        Ok(g) => g,
-                        Err(_) => {
-                            let _ = send_html_response(&mut socket, 500, "Internal Error", "Callback state unavailable.").await;
-                            return;
+                enum CallbackLockResult {
+                    Poisoned,
+                    Outcome(Result<ValidatedCallbackExchange, (OracleConnectionStatus, String)>),
+                }
+
+                let lock_result = {
+                    match pending_flows.lock() {
+                        Ok(mut flows_guard) => {
+                            let outcome = match flows_guard.get_mut(&profile.id) {
+                                Some(flow) if flow.flow_id == flow_id => {
+                                    validate_and_consume_callback(flow, &target, unix_now_secs())
+                                }
+                                _ => Err((
+                                    OracleConnectionStatus::Error,
+                                    "OAuth callback was superseded or no longer active.".to_string(),
+                                )),
+                            };
+                            CallbackLockResult::Outcome(outcome)
                         }
-                    };
-                    match flows_guard.get_mut(&profile.id) {
-                        Some(flow) if flow.flow_id == flow_id => {
-                            validate_and_consume_callback(flow, &target, unix_now_secs())
+                        Err(poison_err) => {
+                            drop(poison_err);
+                            CallbackLockResult::Poisoned
                         }
-                        _ => Err((
-                            OracleConnectionStatus::Error,
-                            "OAuth callback was superseded or no longer active.".to_string(),
-                        )),
                     }
+                };
+
+                let callback_outcome = match lock_result {
+                    CallbackLockResult::Poisoned => {
+                        let _ = send_html_response(
+                            &mut socket,
+                            500,
+                            "Internal Error",
+                            "Callback state unavailable.",
+                        )
+                        .await;
+                        return;
+                    }
+                    CallbackLockResult::Outcome(outcome) => outcome,
                 };
 
                 match callback_outcome {
@@ -1943,8 +2106,8 @@ mod tests {
             "/oauth/callback?code=authcode&state=wrong-state",
             1_000_010,
         );
-        assert!(mismatch.is_err());
-        assert!(mismatch.unwrap_err().1.contains("state"));
+        let mismatch_err = mismatch.err().expect("expected callback validation failure");
+        assert!(mismatch_err.1.contains("state"));
 
         // Expired flow rejected
         let mut f_expired = base_flow.clone();
@@ -1953,8 +2116,8 @@ mod tests {
             "/oauth/callback?code=authcode&state=expected-state-xyz",
             1_000_500,
         );
-        assert!(expired.is_err());
-        assert!(expired.unwrap_err().1.contains("expired"));
+        let expired_err = expired.err().expect("expected callback validation failure");
+        assert!(expired_err.1.contains("expired"));
 
         // Unexpected query param rejected
         let mut f_unexpected = base_flow.clone();
@@ -1963,8 +2126,8 @@ mod tests {
             "/oauth/callback?code=authcode&state=expected-state-xyz&access_token=bad",
             1_000_010,
         );
-        assert!(unexpected.is_err());
-        assert!(unexpected.unwrap_err().1.contains("Unexpected"));
+        let unexpected_err = unexpected.err().expect("expected callback validation failure");
+        assert!(unexpected_err.1.contains("Unexpected"));
 
         // Access denied error handled safely
         let mut f_denied = base_flow.clone();
@@ -1973,8 +2136,8 @@ mod tests {
             "/oauth/callback?error=access_denied&error_description=User%20cancelled&state=expected-state-xyz",
             1_000_010,
         );
-        assert!(denied.is_err());
-        assert_eq!(denied.unwrap_err().0, OracleConnectionStatus::AccessDenied);
+        let denied_err = denied.err().expect("expected callback validation failure");
+        assert_eq!(denied_err.0, OracleConnectionStatus::AccessDenied);
 
         // Valid callback succeeds once, then duplicate is rejected
         let ok = validate_and_consume_callback(
@@ -1989,8 +2152,8 @@ mod tests {
             "/oauth/callback?code=real-auth-code&state=expected-state-xyz",
             1_000_011,
         );
-        assert!(dup.is_err());
-        assert!(dup.unwrap_err().1.contains("Duplicate"));
+        let dup_err = dup.err().expect("expected callback validation failure");
+        assert!(dup_err.1.contains("Duplicate"));
     }
 
     #[test]
@@ -2035,15 +2198,73 @@ mod tests {
         )
         .is_err());
 
-        // Verify serialized frontend summary NEVER leaks token values
+        // Verify an already-expired token (2023 timestamp) is never reported as Authenticated
         let store = Arc::new(InMemoryCredentialStore::new());
         store.save_token("conn-1", &valid).unwrap();
         let manager = OracleOAuthManager::with_credential_store(store.clone());
         let profile = make_test_profile();
+        let expired_summary = manager.compute_profile_status(&profile);
+        assert_eq!(
+            expired_summary.status,
+            OracleConnectionStatus::AuthenticationExpired
+        );
+        assert!(expired_summary.has_token);
+
+        // Save a currently active token issued at unix_now_secs() and verify Authenticated + zero token leaks
+        let active_token = validate_oauth_token_response(
+            OAuthTokenResponse {
+                access_token: Some("eyJ_secret_access_token".to_string()),
+                refresh_token: Some("rt_secret_refresh_token".to_string()),
+                token_type: Some("Bearer".to_string()),
+                expires_in: Some(3600),
+                scope: Some("urn:opc:resource:fa:instance:rest".to_string()),
+            },
+            "fallback",
+            unix_now_secs(),
+        )
+        .unwrap();
+        let now_after_creation = unix_now_secs();
+        eprintln!(
+            "DIAG active: issued={}, expires={}, now={}",
+            active_token.issued_at_epoch,
+            active_token.expires_at_epoch,
+            now_after_creation
+        );
+        assert!(
+            active_token.expires_at_epoch > now_after_creation,
+            "Active token already expired: issued={}, expires={}, now={}",
+            active_token.issued_at_epoch,
+            active_token.expires_at_epoch,
+            now_after_creation
+        );
+
+        store.save_token("conn-1", &active_token).unwrap();
+        let loaded_token = store
+            .load_token("conn-1")
+            .expect("load token")
+            .expect("token must exist");
+        eprintln!(
+            "DIAG loaded: issued={}, expires={}, now={}",
+            loaded_token.issued_at_epoch,
+            loaded_token.expires_at_epoch,
+            unix_now_secs()
+        );
+        assert_eq!(
+            loaded_token.expires_at_epoch,
+            active_token.expires_at_epoch,
+            "Stored token expiry differs from active token"
+        );
+
         let summary = manager.compute_profile_status(&profile);
         let serialized = serde_json::to_string(&summary).unwrap();
         assert!(!serialized.contains("eyJ_secret_access_token"));
         assert!(!serialized.contains("rt_secret_refresh_token"));
+        eprintln!(
+            "DIAG summary: status={:?}, has_token={}, now={}",
+            summary.status,
+            summary.has_token,
+            unix_now_secs()
+        );
         assert_eq!(summary.status, OracleConnectionStatus::Authenticated);
         assert!(summary.has_token);
 

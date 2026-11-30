@@ -82,6 +82,13 @@ export const ROUTES_META: Record<string, RouteMeta> = {
     module: 'Reports',
     description: 'Catalog of OTBI, BI Publisher, and HCM Extract report templates and local exports.',
   },
+  'rest-explorer': {
+    id: 'rest-explorer',
+    title: 'Oracle REST Explorer',
+    breadcrumb: ['FusionOps AI', 'REST Explorer'],
+    module: 'REST Explorer',
+    description: 'Browse verified SCM & HCM Oracle Fusion REST APIs and inspect read-only GET payloads in Demo or Live mode.',
+  },
   connections: {
     id: 'connections',
     title: 'Oracle Fusion Connections',
