@@ -2,16 +2,17 @@
 //!
 //! Architecture:
 //!   Tauri Frontend (React + TypeScript)
-//!     -> Tauri IPC (typed Rust commands)
+//!     -> Tauri IPC (controlled Rust commands)
 //!     -> Local SQLite Persistence (`fusionops.db` in Tauri app data dir)
-//!     -> [Future Phase 4+] Local Python Sidecar (controlled, packaged executable)
-//!     -> [Future Phase 4+] Oracle Fusion REST APIs / Playwright Automation
+//!     -> Local Python Sidecar (stdio JSON Lines managed exclusively by Rust)
+//!     -> [Future Phase 5+] Oracle Fusion REST APIs / Playwright Automation
 //!
 //! Security Boundary:
 //! - No arbitrary SQL execution or shell/process-spawning commands are exposed.
 //! - Credentials, OAuth tokens, and sensitive HCM records are never stored in SQLite.
 
 mod db;
+mod python_sidecar;
 
 use db::{
     activity_log_add_inner, activity_logs_list_inner, connection_profile_delete_inner,
@@ -20,7 +21,11 @@ use db::{
     AddActivityLogInput, AppSettingRecord, CommandResponse, ConnectionProfileRecord, DbInitResult,
     DbState, SaveConnectionProfileInput,
 };
+use python_sidecar::{PythonBackendStatus, PythonHealthInfo, PythonSidecarManager};
+use std::sync::Arc;
 use tauri::{AppHandle, Manager, State};
+
+struct SidecarState(Arc<PythonSidecarManager>);
 
 fn ensure_db_initialized(app: &AppHandle, state: &State<'_, DbState>) -> Result<DbInitResult, String> {
     let mut guard = state
@@ -208,10 +213,64 @@ fn activity_log_add(
     }
 }
 
+#[tauri::command]
+async fn python_backend_start(
+    state: State<'_, SidecarState>,
+) -> Result<CommandResponse<PythonBackendStatus>, String> {
+    let manager = Arc::clone(&state.0);
+    let result = tauri::async_runtime::spawn_blocking(move || manager.start())
+        .await
+        .map_err(|_| "Background sidecar start task failed.".to_string())?;
+    Ok(match result {
+        Ok(status) => CommandResponse::success(status),
+        Err(err) => CommandResponse::failure(err),
+    })
+}
+
+#[tauri::command]
+async fn python_backend_stop(
+    state: State<'_, SidecarState>,
+) -> Result<CommandResponse<PythonBackendStatus>, String> {
+    let manager = Arc::clone(&state.0);
+    let result = tauri::async_runtime::spawn_blocking(move || manager.stop())
+        .await
+        .map_err(|_| "Background sidecar stop task failed.".to_string())?;
+    Ok(match result {
+        Ok(status) => CommandResponse::success(status),
+        Err(err) => CommandResponse::failure(err),
+    })
+}
+
+#[tauri::command]
+async fn python_backend_status(
+    state: State<'_, SidecarState>,
+) -> Result<CommandResponse<PythonBackendStatus>, String> {
+    let manager = Arc::clone(&state.0);
+    let status = tauri::async_runtime::spawn_blocking(move || manager.status())
+        .await
+        .map_err(|_| "Background sidecar status task failed.".to_string())?;
+    Ok(CommandResponse::success(status))
+}
+
+#[tauri::command]
+async fn python_backend_health(
+    state: State<'_, SidecarState>,
+) -> Result<CommandResponse<PythonHealthInfo>, String> {
+    let manager = Arc::clone(&state.0);
+    let result = tauri::async_runtime::spawn_blocking(move || manager.health())
+        .await
+        .map_err(|_| "Background sidecar health task failed.".to_string())?;
+    Ok(match result {
+        Ok(health) => CommandResponse::success(health),
+        Err(err) => CommandResponse::failure(err),
+    })
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .manage(DbState::new())
+        .manage(SidecarState(Arc::new(PythonSidecarManager::new(None))))
         .setup(|app| {
             let state = app.state::<DbState>();
             if let Err(err) = ensure_db_initialized(&app.handle(), &state) {
@@ -219,6 +278,10 @@ pub fn run() {
                     *err_guard = Some(err);
                 }
             }
+            let sidecar_state = app.state::<SidecarState>();
+            sidecar_state
+                .0
+                .set_resource_dir(app.path().resource_dir().ok());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -230,7 +293,18 @@ pub fn run() {
             connection_profile_delete,
             activity_logs_list,
             activity_log_add,
+            python_backend_start,
+            python_backend_stop,
+            python_backend_status,
+            python_backend_health,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running FusionOps AI desktop application");
+        .build(tauri::generate_context!())
+        .expect("error while building FusionOps AI desktop application");
+
+    app.run(|app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            let sidecar_state = app_handle.state::<SidecarState>();
+            let _ = sidecar_state.0.stop();
+        }
+    });
 }

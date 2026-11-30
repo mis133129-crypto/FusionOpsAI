@@ -20,6 +20,7 @@ import {
 import { useApp } from '../../context/AppContext';
 import { getRuntimeStatus } from '../../services/backendBridge';
 import { isUserEligibleForUnlock } from '../../services/hcmService';
+import { getPythonStatusPresentation } from '../../services/pythonBackendService';
 import {
   HcmAccountDistributionChart,
   ScmVolumeChart,
@@ -28,9 +29,19 @@ import { MetricCard } from '../../components/ui/MetricCard';
 import { StatusTag } from '../../components/ui/StatusTag';
 
 export const DashboardView: React.FC = () => {
-  const { navigate, connections, activityLogs, sqliteReady, persistenceMode } =
-    useApp();
-  const runtime = getRuntimeStatus({ sqliteStoreReady: sqliteReady });
+  const {
+    navigate,
+    connections,
+    activityLogs,
+    sqliteReady,
+    persistenceMode,
+    pythonBackendStatus,
+  } = useApp();
+  const runtime = getRuntimeStatus({
+    sqliteStoreReady: sqliteReady,
+    pythonSidecarConnected: pythonBackendStatus.state === 'Connected',
+  });
+  const pythonPresentation = getPythonStatusPresentation(pythonBackendStatus.state);
 
   const lockedHcmCount = DEMO_HCM_USERS.filter((u) => u.locked === true).length;
   const eligibleUnlockCount = DEMO_HCM_USERS.filter(isUserEligibleForUnlock).length;
@@ -343,9 +354,9 @@ export const DashboardView: React.FC = () => {
             <div className="flex items-center justify-between py-1 border-b border-slate-100 dark:border-slate-800/70">
               <span className="text-slate-600 dark:text-slate-300">Local Python Service</span>
               <StatusTag
-                label={runtime.pythonSidecarConnected ? 'Connected' : 'Not Configured'}
-                tone="warning"
-                icon="warn"
+                label={pythonPresentation.label}
+                tone={pythonPresentation.tone}
+                icon={pythonPresentation.icon}
               />
             </div>
             <div className="flex items-center justify-between py-1 border-b border-slate-100 dark:border-slate-800/70">

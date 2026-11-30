@@ -66,11 +66,14 @@ export function detectTauriRuntime(): boolean {
 
 export function getRuntimeStatus(options?: {
   sqliteStoreReady?: boolean;
+  pythonSidecarConnected?: boolean;
 }): BackendRuntimeStatus {
   const tauriDetected = detectTauriRuntime();
   return {
     tauriShellDetected: tauriDetected,
-    pythonSidecarConnected: false,
+    pythonSidecarConnected: Boolean(
+      tauriDetected && options?.pythonSidecarConnected
+    ),
     sqliteStoreReady: Boolean(tauriDetected && options?.sqliteStoreReady),
     playwrightEngineReady: false,
     oracleFusionConnected: false,

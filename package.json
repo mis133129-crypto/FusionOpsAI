@@ -11,7 +11,7 @@
     "preview": "vite preview --host localhost --port 1420",
     "clean": "node -e \"require('fs').rmSync('dist', { recursive: true, force: true })\"",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/services/__tests__/phase1Safety.test.ts src/services/__tests__/phase3Persistence.test.ts",
+    "test": "tsx --test src/services/__tests__/phase1Safety.test.ts src/services/__tests__/phase3Persistence.test.ts src/services/__tests__/phase4PythonBackend.test.ts",
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
     "tauri:build": "tauri build"

@@ -20,6 +20,7 @@ import {
   Workflow,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
+import { detectTauriRuntime } from '../../services/backendBridge';
 import { NavRouteId } from '../../types';
 
 interface NavButtonProps {
@@ -38,7 +39,17 @@ export const Sidebar: React.FC = () => {
     toggleSidebar,
     expandedGroups,
     toggleGroup,
+    sqliteReady,
+    pythonBackendStatus,
   } = useApp();
+  const isTauri = detectTauriRuntime();
+  const runtimeLabel = !isTauri
+    ? 'Browser'
+    : sqliteReady && pythonBackendStatus.state === 'Connected'
+    ? 'SQLite + Py'
+    : sqliteReady
+    ? 'SQLite'
+    : 'Desktop';
 
   const NavButton: React.FC<NavButtonProps> = ({
     id,
@@ -278,9 +289,11 @@ export const Sidebar: React.FC = () => {
           <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
             <span className="inline-flex items-center gap-1.5 font-medium">
               <Activity className="w-3.5 h-3.5 text-amber-500" />
-              Demo Mode
+              Demo Data
             </span>
-            <span className="font-mono text-slate-400 dark:text-slate-500">Phase 1</span>
+            <span className="font-mono text-slate-400 dark:text-slate-500">
+              {runtimeLabel}
+            </span>
           </div>
         </div>
       )}

@@ -24,6 +24,14 @@ import {
   saveSetting,
 } from '../services/persistenceService';
 import {
+  checkPythonBackendHealth as invokeCheckPythonBackendHealth,
+  DEFAULT_UNAVAILABLE_PYTHON_STATUS,
+  getPythonBackendStatus as invokeGetPythonBackendStatus,
+  PythonBackendStatus,
+  startPythonBackend as invokeStartPythonBackend,
+  stopPythonBackend as invokeStopPythonBackend,
+} from '../services/pythonBackendService';
+import {
   ActivityLogEntry,
   ActivityResult,
   AppNotification,
@@ -33,6 +41,7 @@ import {
 } from '../types';
 
 export type AppPersistenceMode = 'sqlite' | 'browser-fallback' | 'error';
+export type PythonBackendAction = 'starting' | 'stopping' | 'checking' | null;
 
 interface AppContextValue {
   theme: ThemeMode;
@@ -67,6 +76,14 @@ interface AppContextValue {
   clearPersistenceError: () => void;
   userSettings: Record<string, string>;
   updateUserSetting: (key: string, value: string) => Promise<boolean>;
+  pythonBackendStatus: PythonBackendStatus;
+  pythonBackendLoading: boolean;
+  pythonBackendAction: PythonBackendAction;
+  pythonBackendError: string | null;
+  refreshPythonBackendStatus: () => Promise<void>;
+  startPythonBackend: () => Promise<{ ok: boolean; error?: string }>;
+  stopPythonBackend: () => Promise<{ ok: boolean; error?: string }>;
+  checkPythonBackendHealth: () => Promise<{ ok: boolean; error?: string }>;
 }
 
 const AppContext = createContext<AppContextValue | undefined>(undefined);
@@ -141,6 +158,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     default_ai_context: 'General',
     activity_log_limit: '200',
   });
+  const [pythonBackendStatus, setPythonBackendStatus] = useState<PythonBackendStatus>(
+    () =>
+      isTauri
+        ? {
+            ...DEFAULT_UNAVAILABLE_PYTHON_STATUS,
+            state: 'Not Started',
+            packagingMode: 'development-python',
+            lastError: null,
+          }
+        : DEFAULT_UNAVAILABLE_PYTHON_STATUS
+  );
+  const [pythonBackendLoading, setPythonBackendLoading] = useState<boolean>(false);
+  const [pythonBackendAction, setPythonBackendAction] =
+    useState<PythonBackendAction>(null);
+  const [pythonBackendError, setPythonBackendError] = useState<string | null>(null);
 
   const hydratedFromSqliteRef = useRef(false);
   const sqliteReadyRef = useRef(false);
@@ -232,6 +264,54 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     };
 
     bootstrapPromiseRef.current = runBootstrap();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isTauri]);
+
+  const refreshPythonBackendStatus = useCallback(async () => {
+    if (!isTauri) {
+      setPythonBackendStatus({ ...DEFAULT_UNAVAILABLE_PYTHON_STATUS });
+      setPythonBackendError(DEFAULT_UNAVAILABLE_PYTHON_STATUS.lastError);
+      return;
+    }
+
+    const res = await invokeGetPythonBackendStatus();
+    if (res.ok && res.data) {
+      setPythonBackendStatus(res.data);
+      setPythonBackendError(res.data.lastError);
+    } else if (res.error) {
+      setPythonBackendError(res.error);
+    }
+  }, [isTauri]);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    const probePython = async () => {
+      if (!isTauri) {
+        setPythonBackendStatus({ ...DEFAULT_UNAVAILABLE_PYTHON_STATUS });
+        setPythonBackendError(DEFAULT_UNAVAILABLE_PYTHON_STATUS.lastError);
+        return;
+      }
+      const res = await invokeGetPythonBackendStatus();
+      if (cancelled) return;
+      if (res.ok && res.data) {
+        setPythonBackendStatus(res.data);
+        setPythonBackendError(res.data.lastError);
+      } else if (res.error) {
+        setPythonBackendStatus((prev) => ({
+          ...prev,
+          state: 'Error',
+          running: false,
+          lastError: res.error ?? 'Failed to query Python sidecar status.',
+        }));
+        setPythonBackendError(res.error);
+      }
+    };
+
+    void probePython();
 
     return () => {
       cancelled = true;
@@ -463,6 +543,150 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setPersistenceError(null);
   }, []);
 
+  const startPythonBackend = useCallback(async (): Promise<{
+    ok: boolean;
+    error?: string;
+  }> => {
+    if (!isTauri) {
+      const msg = 'Local Python backend requires the Tauri Windows desktop runtime.';
+      setPythonBackendError(msg);
+      return { ok: false, error: msg };
+    }
+
+    setPythonBackendLoading(true);
+    setPythonBackendAction('starting');
+    setPythonBackendError(null);
+    setPythonBackendStatus((prev) => ({
+      ...prev,
+      state: 'Starting',
+      lastError: null,
+    }));
+
+    const res = await invokeStartPythonBackend();
+    setPythonBackendLoading(false);
+    setPythonBackendAction(null);
+
+    if (res.ok && res.data) {
+      setPythonBackendStatus(res.data);
+      setPythonBackendError(res.data.lastError);
+      if (sqliteReadyRef.current) {
+        addActivityLog(
+          'Python Sidecar',
+          'Started Local Python Backend',
+          'Success',
+          `Connected PID ${res.data.pid ?? 'unknown'} (${res.data.pythonVersion ?? 'Python'})`
+        );
+      }
+      return { ok: true };
+    }
+
+    const errorMessage = res.error || 'Failed to start local Python backend.';
+    await refreshPythonBackendStatus();
+    setPythonBackendError(errorMessage);
+    if (sqliteReadyRef.current) {
+      addActivityLog(
+        'Python Sidecar',
+        'Failed to Start Local Python Backend',
+        'Warning',
+        errorMessage
+      );
+    }
+    return { ok: false, error: errorMessage };
+  }, [isTauri, addActivityLog, refreshPythonBackendStatus]);
+
+  const stopPythonBackend = useCallback(async (): Promise<{
+    ok: boolean;
+    error?: string;
+  }> => {
+    if (!isTauri) {
+      const msg = 'Local Python backend is not active in Browser Preview mode.';
+      setPythonBackendError(msg);
+      return { ok: false, error: msg };
+    }
+
+    setPythonBackendLoading(true);
+    setPythonBackendAction('stopping');
+    setPythonBackendError(null);
+
+    const res = await invokeStopPythonBackend();
+    setPythonBackendLoading(false);
+    setPythonBackendAction(null);
+
+    if (res.ok && res.data) {
+      setPythonBackendStatus(res.data);
+      setPythonBackendError(res.data.lastError);
+      if (sqliteReadyRef.current) {
+        addActivityLog(
+          'Python Sidecar',
+          'Stopped Local Python Backend',
+          'Info',
+          'Local Python sidecar process stopped gracefully.'
+        );
+      }
+      return { ok: true };
+    }
+
+    const errorMessage = res.error || 'Failed to stop local Python backend.';
+    await refreshPythonBackendStatus();
+    setPythonBackendError(errorMessage);
+    return { ok: false, error: errorMessage };
+  }, [isTauri, addActivityLog, refreshPythonBackendStatus]);
+
+  const checkPythonBackendHealth = useCallback(async (): Promise<{
+    ok: boolean;
+    error?: string;
+  }> => {
+    if (!isTauri) {
+      const msg = 'Local Python backend health check requires the Tauri desktop shell.';
+      setPythonBackendError(msg);
+      return { ok: false, error: msg };
+    }
+
+    setPythonBackendLoading(true);
+    setPythonBackendAction('checking');
+    setPythonBackendError(null);
+
+    const res = await invokeCheckPythonBackendHealth();
+    setPythonBackendLoading(false);
+    setPythonBackendAction(null);
+
+    if (res.ok && res.data) {
+      const healthData = res.data;
+      setPythonBackendStatus((prev) => ({
+        ...prev,
+        state: 'Connected',
+        running: true,
+        pid: healthData.pid,
+        pythonVersion: healthData.pythonVersion,
+        lastHealth: healthData,
+        lastError: null,
+      }));
+      setPythonBackendError(null);
+      if (sqliteReadyRef.current) {
+        addActivityLog(
+          'Python Sidecar',
+          'Python Backend Health Check',
+          'Success',
+          `PID ${healthData.pid} healthy (uptime ${healthData.uptimeSeconds.toFixed(1)}s)`
+        );
+      }
+      return { ok: true };
+    }
+
+    const errorMessage = res.error || 'Python backend health check failed.';
+    await refreshPythonBackendStatus();
+    setPythonBackendError(errorMessage);
+    if (sqliteReadyRef.current) {
+      addActivityLog(
+        'Python Sidecar',
+        'Python Backend Health Check Failed',
+        'Warning',
+        errorMessage
+      );
+    }
+    return { ok: false, error: errorMessage };
+  }, [isTauri, addActivityLog, refreshPythonBackendStatus]);
+
   const markAllNotificationsRead = useCallback(() => {
     setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
   }, []);
@@ -500,6 +724,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         clearPersistenceError,
         userSettings,
         updateUserSetting,
+        pythonBackendStatus,
+        pythonBackendLoading,
+        pythonBackendAction,
+        pythonBackendError,
+        refreshPythonBackendStatus,
+        startPythonBackend,
+        stopPythonBackend,
+        checkPythonBackendHealth,
       }}
     >
       {children}
