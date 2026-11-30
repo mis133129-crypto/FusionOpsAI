@@ -33,6 +33,13 @@ export interface ConnectionProfileRecord {
   baseUrl: string;
   authType: string;
   identityDomain: string;
+  oauthClientId?: string;
+  oauthRedirectUri?: string;
+  oauthScope?: string;
+  discoveredAuthEndpoint?: string;
+  discoveredTokenEndpoint?: string;
+  discoveredIssuer?: string;
+  discoveredAt?: string;
   isDefault: boolean;
   createdAt: string;
   updatedAt: string;
@@ -45,6 +52,9 @@ export interface SaveConnectionProfileInput {
   baseUrl: string;
   authType: string;
   identityDomain: string;
+  oauthClientId?: string;
+  oauthRedirectUri?: string;
+  oauthScope?: string;
   isDefault: boolean;
 }
 
@@ -260,8 +270,13 @@ export async function saveConnectionProfile(
   const trimmedName = input.profileName.trim();
   const trimmedEnv = input.environmentName.trim();
   const trimmedUrl = input.baseUrl.trim().replace(/\/+$/, '');
-  const trimmedDomain = input.identityDomain.trim();
+  const trimmedDomain = input.identityDomain.trim().replace(/\/+$/, '');
   const trimmedAuth = input.authType.trim();
+  const trimmedClientId = (input.oauthClientId ?? '').trim();
+  const trimmedRedirectUri =
+    (input.oauthRedirectUri ?? '').trim() ||
+    'http://127.0.0.1:48920/oauth/callback';
+  const trimmedScope = (input.oauthScope ?? '').trim();
 
   if (!trimmedId || !trimmedName || !trimmedEnv || !trimmedDomain) {
     return {
@@ -280,7 +295,10 @@ export async function saveConnectionProfile(
   if (
     containsForbiddenSecret(trimmedName) ||
     containsForbiddenSecret(trimmedUrl) ||
-    containsForbiddenSecret(trimmedDomain)
+    containsForbiddenSecret(trimmedDomain) ||
+    containsForbiddenSecret(trimmedClientId) ||
+    containsForbiddenSecret(trimmedRedirectUri) ||
+    containsForbiddenSecret(trimmedScope)
   ) {
     return {
       ok: false,
@@ -296,6 +314,9 @@ export async function saveConnectionProfile(
     baseUrl: trimmedUrl,
     authType: trimmedAuth,
     identityDomain: trimmedDomain,
+    oauthClientId: trimmedClientId,
+    oauthRedirectUri: trimmedRedirectUri,
+    oauthScope: trimmedScope,
     isDefault: Boolean(input.isDefault),
   };
 
@@ -306,6 +327,10 @@ export async function saveConnectionProfile(
       mode: 'browser-fallback',
       data: {
         ...payload,
+        discoveredAuthEndpoint: '',
+        discoveredTokenEndpoint: '',
+        discoveredIssuer: '',
+        discoveredAt: '',
         createdAt: now,
         updatedAt: now,
       },
@@ -438,6 +463,12 @@ export function mapProfileRecordToConnection(
     ? (record.authType as AuthMethod)
     : 'OAuth 2.0 Authorization Code + PKCE';
 
+  const hasDiscovery =
+    Boolean(record.discoveredAuthEndpoint?.trim()) &&
+    Boolean(record.discoveredTokenEndpoint?.trim());
+  const hasOAuthClient =
+    Boolean(record.oauthClientId?.trim()) && Boolean(record.oauthScope?.trim());
+
   return {
     id: record.id,
     environmentName: record.profileName,
@@ -445,12 +476,19 @@ export function mapProfileRecordToConnection(
     fusionBaseUrl: record.baseUrl,
     identityDomain: record.identityDomain,
     authMethod,
-    status: 'Disconnected',
+    status: hasDiscovery && hasOAuthClient ? 'Ready to Authenticate' : 'Disconnected',
     lastTestedAt: null,
     lastTestMessage: record.isDefault
-      ? 'Default profile loaded from local SQLite (Disconnected).'
-      : 'Loaded from local SQLite (Disconnected).',
-    pkceRedirectUri: 'http://127.0.0.1:48920/oauth/callback',
+      ? 'Default profile loaded from local SQLite.'
+      : 'Loaded from local SQLite.',
+    pkceRedirectUri:
+      record.oauthRedirectUri?.trim() || 'http://127.0.0.1:48920/oauth/callback',
+    oauthClientId: record.oauthClientId ?? '',
+    oauthScope: record.oauthScope ?? '',
+    discoveredAuthEndpoint: record.discoveredAuthEndpoint ?? '',
+    discoveredTokenEndpoint: record.discoveredTokenEndpoint ?? '',
+    discoveredIssuer: record.discoveredIssuer ?? '',
+    discoveredAt: record.discoveredAt ?? '',
   };
 }
 
@@ -465,6 +503,10 @@ export function mapConnectionToProfileInput(
     baseUrl: conn.fusionBaseUrl,
     authType: conn.authMethod,
     identityDomain: conn.identityDomain,
+    oauthClientId: conn.oauthClientId ?? '',
+    oauthRedirectUri:
+      conn.pkceRedirectUri || 'http://127.0.0.1:48920/oauth/callback',
+    oauthScope: conn.oauthScope ?? '',
     isDefault,
   };
 }

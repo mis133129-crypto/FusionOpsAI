@@ -20,6 +20,7 @@ import {
 import { useApp } from '../../context/AppContext';
 import { getRuntimeStatus } from '../../services/backendBridge';
 import { isUserEligibleForUnlock } from '../../services/hcmService';
+import { getOracleStatusPresentation } from '../../services/oracleConnectionService';
 import { getPythonStatusPresentation } from '../../services/pythonBackendService';
 import {
   HcmAccountDistributionChart,
@@ -27,6 +28,7 @@ import {
 } from '../../components/ui/EnterpriseCharts';
 import { MetricCard } from '../../components/ui/MetricCard';
 import { StatusTag } from '../../components/ui/StatusTag';
+import type { OracleConnectionLifecycleStatus } from '../../types';
 
 export const DashboardView: React.FC = () => {
   const {
@@ -36,10 +38,18 @@ export const DashboardView: React.FC = () => {
     sqliteReady,
     persistenceMode,
     pythonBackendStatus,
+    oracleStatuses,
   } = useApp();
+  const anyOracleConnected = Object.values(oracleStatuses).some(
+    (s) => s.status === 'Connected'
+  );
+  const anyOracleAuthenticated = Object.values(oracleStatuses).some(
+    (s) => s.status === 'Authenticated'
+  );
   const runtime = getRuntimeStatus({
     sqliteStoreReady: sqliteReady,
     pythonSidecarConnected: pythonBackendStatus.state === 'Connected',
+    oracleFusionConnected: anyOracleConnected,
   });
   const pythonPresentation = getPythonStatusPresentation(pythonBackendStatus.state);
 
@@ -57,6 +67,19 @@ export const DashboardView: React.FC = () => {
   );
 
   const primaryConnection = connections[0];
+  const primaryOracleStatus: OracleConnectionLifecycleStatus =
+    (primaryConnection
+      ? oracleStatuses[primaryConnection.id]?.status
+      : undefined) ?? 'Disconnected';
+  const primaryOraclePresentation =
+    getOracleStatusPresentation(primaryOracleStatus);
+  const aggregateOraclePresentation = getOracleStatusPresentation(
+    anyOracleConnected
+      ? 'Connected'
+      : anyOracleAuthenticated
+      ? 'Authenticated'
+      : primaryOracleStatus
+  );
 
   return (
     <div className="space-y-6">
@@ -128,7 +151,11 @@ export const DashboardView: React.FC = () => {
               <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 font-display">
                 Oracle Fusion Connection
               </span>
-              <StatusTag label="Disconnected" tone="danger" icon="disconnected" />
+              <StatusTag
+                label={primaryOraclePresentation.label}
+                tone={primaryOraclePresentation.tone}
+                icon={primaryOraclePresentation.icon}
+              />
             </div>
 
             <div className="space-y-1.5 text-xs">
@@ -155,8 +182,19 @@ export const DashboardView: React.FC = () => {
 
           <div className="mt-4 pt-3 border-t border-slate-200 dark:border-slate-800/80 flex items-center justify-between">
             <span className="inline-flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
-              <WifiOff className="w-3.5 h-3.5 text-rose-500" />
-              Live API calls disabled
+              {primaryOracleStatus === 'Connected' ? (
+                <>
+                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" />
+                  Read-only REST verified
+                </>
+              ) : (
+                <>
+                  <WifiOff className="w-3.5 h-3.5 text-rose-500" />
+                  {primaryOracleStatus === 'Authenticated'
+                    ? 'Token stored · run Connection Test'
+                    : 'Live API calls idle'}
+                </>
+              )}
             </span>
             <button
               type="button"
@@ -386,8 +424,14 @@ export const DashboardView: React.FC = () => {
               />
             </div>
             <div className="flex items-center justify-between py-1">
-              <span className="text-slate-600 dark:text-slate-300">Oracle Fusion Cloud API</span>
-              <StatusTag label="Disconnected" tone="danger" icon="disconnected" />
+              <span className="text-slate-600 dark:text-slate-300">
+                Oracle Fusion Cloud API
+              </span>
+              <StatusTag
+                label={aggregateOraclePresentation.label}
+                tone={aggregateOraclePresentation.tone}
+                icon={aggregateOraclePresentation.icon}
+              />
             </div>
           </div>
         </div>

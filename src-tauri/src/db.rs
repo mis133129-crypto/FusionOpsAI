@@ -86,6 +86,10 @@ pub struct AppSettingRecord {
     pub updated_at: String,
 }
 
+fn default_redirect_uri() -> String {
+    "http://127.0.0.1:48920/oauth/callback".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectionProfileRecord {
@@ -95,6 +99,13 @@ pub struct ConnectionProfileRecord {
     pub base_url: String,
     pub auth_type: String,
     pub identity_domain: String,
+    pub oauth_client_id: String,
+    pub oauth_redirect_uri: String,
+    pub oauth_scope: String,
+    pub discovered_auth_endpoint: String,
+    pub discovered_token_endpoint: String,
+    pub discovered_issuer: String,
+    pub discovered_at: String,
     pub is_default: bool,
     pub created_at: String,
     pub updated_at: String,
@@ -109,6 +120,12 @@ pub struct SaveConnectionProfileInput {
     pub base_url: String,
     pub auth_type: String,
     pub identity_domain: String,
+    #[serde(default)]
+    pub oauth_client_id: String,
+    #[serde(default = "default_redirect_uri")]
+    pub oauth_redirect_uri: String,
+    #[serde(default)]
+    pub oauth_scope: String,
     pub is_default: bool,
 }
 
@@ -166,6 +183,131 @@ fn validate_setting_input(key: &str, value: &str) -> Result<(String, String), St
     Ok((trimmed_key.to_string(), value.to_string()))
 }
 
+fn validate_https_oracle_base_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 || trimmed.chars().any(char::is_whitespace) {
+        return Err("Base URL must be a valid HTTPS URL without whitespace.".to_string());
+    }
+    let parsed =
+        url::Url::parse(trimmed).map_err(|_| "Base URL must be a valid HTTPS URL.".to_string())?;
+    if parsed.scheme() != "https" {
+        return Err("Base URL must use HTTPS.".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Base URL must not contain embedded credentials.".to_string());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("Base URL must not contain query parameters or fragments.".to_string());
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "Base URL must include a valid hostname.".to_string())?;
+    if !host.contains('.') || host.eq_ignore_ascii_case("localhost") {
+        return Err("Base URL must specify a valid Oracle Cloud hostname.".to_string());
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if ip.is_loopback() || ip.is_unspecified() {
+            return Err("Base URL cannot target a loopback IP address.".to_string());
+        }
+    }
+    let path = parsed.path().trim_end_matches('/');
+    if !path.is_empty() {
+        return Err("Fusion Base URL should be the tenant origin only (e.g., https://tenant.fa.ocs.oraclecloud.com).".to_string());
+    }
+    let mut normalized = format!("https://{}", host.to_ascii_lowercase());
+    if let Some(port) = parsed.port() {
+        normalized.push_str(&format!(":{}", port));
+    }
+    Ok(normalized)
+}
+
+fn validate_identity_domain_input(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.len() < 5 || trimmed.len() > 255 || trimmed.chars().any(char::is_whitespace) {
+        return Err("Identity domain must be a valid HTTPS URL or hostname.".to_string());
+    }
+    if trimmed.contains('@') || trimmed.contains('?') || trimmed.contains('#') {
+        return Err("Identity domain must not contain credentials, query parameters, or fragments.".to_string());
+    }
+
+    if trimmed.contains("://") {
+        let parsed = url::Url::parse(trimmed)
+            .map_err(|_| "Identity domain URL is malformed.".to_string())?;
+        if parsed.scheme() != "https" {
+            return Err("Identity domain must use HTTPS.".to_string());
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err("Identity domain must not contain embedded credentials.".to_string());
+        }
+        let path = parsed.path().trim_end_matches('/');
+        if !path.is_empty() {
+            return Err("Identity domain URL must not include a path.".to_string());
+        }
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| "Identity domain URL must include a valid hostname.".to_string())?;
+        if !host.contains('.') || host.eq_ignore_ascii_case("localhost") {
+            return Err("Identity domain must specify a valid domain hostname.".to_string());
+        }
+        let mut normalized = format!("https://{}", host.to_ascii_lowercase());
+        if let Some(port) = parsed.port() {
+            normalized.push_str(&format!(":{}", port));
+        }
+        Ok(normalized)
+    } else {
+        if trimmed.contains('/') || !trimmed.contains('.') {
+            return Err("Identity domain must be a valid domain identifier.".to_string());
+        }
+        let candidate_url = format!("https://{}", trimmed);
+        let parsed = url::Url::parse(&candidate_url)
+            .map_err(|_| "Identity domain hostname is invalid.".to_string())?;
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| "Identity domain hostname is invalid.".to_string())?;
+        if !host.contains('.') || host.eq_ignore_ascii_case("localhost") {
+            return Err("Identity domain must specify a valid domain hostname.".to_string());
+        }
+        Ok(trimmed.to_ascii_lowercase())
+    }
+}
+
+pub fn validate_oauth_redirect_uri_input(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(default_redirect_uri());
+    }
+    if trimmed.len() > 256 || trimmed.chars().any(char::is_whitespace) {
+        return Err("OAuth Redirect URI must be a valid loopback URL without whitespace.".to_string());
+    }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| "OAuth Redirect URI is malformed.".to_string())?;
+    if parsed.scheme() != "http" {
+        return Err("Desktop loopback Redirect URI must use http://127.0.0.1:<port>/path.".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("OAuth Redirect URI must not contain credentials.".to_string());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("OAuth Redirect URI must not contain query parameters or fragments.".to_string());
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "OAuth Redirect URI must specify 127.0.0.1 or localhost.".to_string())?;
+    if host != "127.0.0.1" && !host.eq_ignore_ascii_case("localhost") {
+        return Err("OAuth Redirect URI must bind strictly to 127.0.0.1 or localhost.".to_string());
+    }
+    let port = parsed
+        .port()
+        .ok_or_else(|| "OAuth Redirect URI must include an explicit loopback port (e.g., 48920).".to_string())?;
+    if port < 1024 {
+        return Err("OAuth Redirect URI port must be >= 1024.".to_string());
+    }
+    if parsed.path().is_empty() || parsed.path() == "/" {
+        return Err("OAuth Redirect URI must include a callback path (e.g., /oauth/callback).".to_string());
+    }
+    Ok(format!("http://{}:{}{}", host.to_ascii_lowercase(), port, parsed.path()))
+}
+
 fn validate_connection_profile_input(
     input: &SaveConnectionProfileInput,
 ) -> Result<SaveConnectionProfileInput, String> {
@@ -190,36 +332,33 @@ fn validate_connection_profile_input(
         return Err("Environment name must be between 1 and 40 characters.".to_string());
     }
 
-    let base_url = input.base_url.trim().trim_end_matches('/');
-    if !base_url.starts_with("https://") || base_url.len() <= 8 || base_url.len() > 512 {
-        return Err("Base URL must be a valid HTTPS URL.".to_string());
-    }
-    if base_url.chars().any(char::is_whitespace) {
-        return Err("Base URL must not contain whitespace.".to_string());
-    }
-    let after_scheme = &base_url["https://".len()..];
-    let host_part = after_scheme.split('/').next().unwrap_or("");
-    if host_part.is_empty() || !host_part.contains('.') || host_part.contains('@') {
-        return Err("Base URL must specify a valid HTTPS host without embedded credentials.".to_string());
-    }
+    let base_url = validate_https_oracle_base_url(&input.base_url)?;
 
     let auth_type = input.auth_type.trim();
     if !ALLOWED_AUTH_TYPES.contains(&auth_type) {
         return Err("Unsupported or insecure authentication type.".to_string());
     }
 
-    let identity_domain = input.identity_domain.trim();
-    if identity_domain.len() < 5
-        || identity_domain.len() > 255
-        || identity_domain.chars().any(char::is_whitespace)
-        || !identity_domain.contains('.')
-    {
-        return Err("Identity domain must be a valid domain identifier.".to_string());
+    let identity_domain = validate_identity_domain_input(&input.identity_domain)?;
+
+    let oauth_client_id = input.oauth_client_id.trim();
+    if oauth_client_id.len() > 256 || oauth_client_id.chars().any(char::is_whitespace) {
+        return Err("OAuth Client ID must not contain whitespace or exceed 256 characters.".to_string());
+    }
+
+    let oauth_redirect_uri = validate_oauth_redirect_uri_input(&input.oauth_redirect_uri)?;
+
+    let oauth_scope = input.oauth_scope.trim();
+    if oauth_scope.len() > 512 {
+        return Err("OAuth Scope must not exceed 512 characters.".to_string());
     }
 
     if contains_forbidden_secret(profile_name)
-        || contains_forbidden_secret(base_url)
-        || contains_forbidden_secret(identity_domain)
+        || contains_forbidden_secret(&base_url)
+        || contains_forbidden_secret(&identity_domain)
+        || contains_forbidden_secret(oauth_client_id)
+        || contains_forbidden_secret(&oauth_redirect_uri)
+        || contains_forbidden_secret(oauth_scope)
     {
         return Err(
             "Connection profile metadata must not contain passwords, tokens, or secrets."
@@ -231,9 +370,12 @@ fn validate_connection_profile_input(
         id: id.to_string(),
         profile_name: profile_name.to_string(),
         environment_name: env_name.to_string(),
-        base_url: base_url.to_string(),
+        base_url,
         auth_type: auth_type.to_string(),
-        identity_domain: identity_domain.to_string(),
+        identity_domain,
+        oauth_client_id: oauth_client_id.to_string(),
+        oauth_redirect_uri,
+        oauth_scope: oauth_scope.to_string(),
         is_default: input.is_default,
     })
 }
@@ -378,15 +520,89 @@ fn run_migrations(conn: &mut Connection) -> Result<i64, String> {
             .map_err(|_| "Failed to commit schema migration version 1.".to_string())?;
     }
 
-    let current_version: i64 = conn
+    let v2_applied: Option<i64> = conn
         .query_row(
-            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
-            [],
+            "SELECT version FROM schema_migrations WHERE version = ?1",
+            params![2],
             |row| row.get(0),
         )
-        .map_err(|_| "Failed to determine current schema version.".to_string())?;
+        .optional()
+        .map_err(|_| "Failed to query schema_migrations for v2.".to_string())?;
+
+    if v2_applied.is_none() {
+        let tx = conn
+            .transaction()
+            .map_err(|_| "Failed to start v2 migration transaction.".to_string())?;
+
+        let columns_to_add = [
+            ("oauth_client_id", "TEXT NOT NULL DEFAULT ''"),
+            (
+                "oauth_redirect_uri",
+                "TEXT NOT NULL DEFAULT 'http://127.0.0.1:48920/oauth/callback'",
+            ),
+            ("oauth_scope", "TEXT NOT NULL DEFAULT ''"),
+            ("discovered_auth_endpoint", "TEXT NOT NULL DEFAULT ''"),
+            ("discovered_token_endpoint", "TEXT NOT NULL DEFAULT ''"),
+            ("discovered_issuer", "TEXT NOT NULL DEFAULT ''"),
+            ("discovered_at", "TEXT NOT NULL DEFAULT ''"),
+        ];
+
+        for (col_name, col_def) in columns_to_add {
+            let has_col: bool = {
+                let mut stmt = tx
+                    .prepare("PRAGMA table_info(connection_profiles)")
+                    .map_err(|_| "Failed to inspect connection_profiles schema.".to_string())?;
+                let mut rows = stmt
+                    .query([])
+                    .map_err(|_| "Failed to read connection_profiles columns.".to_string())?;
+                let mut found = false;
+                while let Some(row) = rows
+                    .next()
+                    .map_err(|_| "Failed to iterate table_info rows.".to_string())?
+                {
+                    let name: String = row
+                        .get(1)
+                        .map_err(|_| "Failed to read column name.".to_string())?;
+                    if name == col_name {
+                        found = true;
+                        break;
+                    }
+                }
+                found
+            };
+
+            if !has_col {
+                let alter_sql = format!(
+                    "ALTER TABLE connection_profiles ADD COLUMN {} {}",
+                    col_name, col_def
+                );
+                tx.execute_batch(&alter_sql)
+                    .map_err(|_| format!("Failed adding column {} in v2 migration.", col_name))?;
+            }
+        }
+
+        tx.execute(
+            "INSERT INTO schema_migrations (version) VALUES (?1)",
+            params![2],
+        )
+        .map_err(|_| "Failed to record schema migration version 2.".to_string())?;
+
+        tx.commit()
+            .map_err(|_| "Failed to commit schema migration version 2.".to_string())?;
+    }
+
+    let current_version: i64 = get_schema_version_inner(conn)?;
 
     Ok(current_version)
+}
+
+pub fn get_schema_version_inner(conn: &Connection) -> Result<i64, String> {
+    conn.query_row(
+        "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(|_| "Failed to determine current schema version.".to_string())
 }
 
 pub fn settings_get_all_inner(conn: &Connection) -> Result<Vec<AppSettingRecord>, String> {
@@ -450,12 +666,59 @@ pub fn settings_save_inner(
     .map_err(|_| "Failed to reload saved application setting.".to_string())
 }
 
+fn map_connection_profile_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConnectionProfileRecord> {
+    let is_default_int: i64 = row.get(13)?;
+    Ok(ConnectionProfileRecord {
+        id: row.get(0)?,
+        profile_name: row.get(1)?,
+        environment_name: row.get(2)?,
+        base_url: row.get(3)?,
+        auth_type: row.get(4)?,
+        identity_domain: row.get(5)?,
+        oauth_client_id: row.get(6)?,
+        oauth_redirect_uri: row.get(7)?,
+        oauth_scope: row.get(8)?,
+        discovered_auth_endpoint: row.get(9)?,
+        discovered_token_endpoint: row.get(10)?,
+        discovered_issuer: row.get(11)?,
+        discovered_at: row.get(12)?,
+        is_default: is_default_int != 0,
+        created_at: row.get(14)?,
+        updated_at: row.get(15)?,
+    })
+}
+
+pub fn connection_profile_get_inner(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<ConnectionProfileRecord>, String> {
+    let trimmed_id = id.trim();
+    if trimmed_id.is_empty() || trimmed_id.len() > 80 {
+        return Err("Invalid connection profile ID.".to_string());
+    }
+
+    conn.query_row(
+        "SELECT id, profile_name, environment_name, base_url, auth_type, identity_domain,
+                oauth_client_id, oauth_redirect_uri, oauth_scope,
+                discovered_auth_endpoint, discovered_token_endpoint, discovered_issuer, discovered_at,
+                is_default, created_at, updated_at
+         FROM connection_profiles
+         WHERE id = ?1",
+        params![trimmed_id],
+        map_connection_profile_row,
+    )
+    .optional()
+    .map_err(|_| "Failed to load connection profile.".to_string())
+}
+
 pub fn connection_profiles_list_inner(
     conn: &Connection,
 ) -> Result<Vec<ConnectionProfileRecord>, String> {
     let mut stmt = conn
         .prepare(
             "SELECT id, profile_name, environment_name, base_url, auth_type, identity_domain,
+                    oauth_client_id, oauth_redirect_uri, oauth_scope,
+                    discovered_auth_endpoint, discovered_token_endpoint, discovered_issuer, discovered_at,
                     is_default, created_at, updated_at
              FROM connection_profiles
              ORDER BY is_default DESC, updated_at DESC",
@@ -463,20 +726,7 @@ pub fn connection_profiles_list_inner(
         .map_err(|_| "Failed to prepare connection profiles query.".to_string())?;
 
     let rows = stmt
-        .query_map([], |row| {
-            let is_default_int: i64 = row.get(6)?;
-            Ok(ConnectionProfileRecord {
-                id: row.get(0)?,
-                profile_name: row.get(1)?,
-                environment_name: row.get(2)?,
-                base_url: row.get(3)?,
-                auth_type: row.get(4)?,
-                identity_domain: row.get(5)?,
-                is_default: is_default_int != 0,
-                created_at: row.get(7)?,
-                updated_at: row.get(8)?,
-            })
-        })
+        .query_map([], map_connection_profile_row)
         .map_err(|_| "Failed to query connection profiles.".to_string())?;
 
     let mut results = Vec::new();
@@ -503,10 +753,11 @@ pub fn connection_profile_save_inner(
     let default_int: i64 = if valid.is_default { 1 } else { 0 };
     tx.execute(
         "INSERT INTO connection_profiles (
-            id, profile_name, environment_name, base_url, auth_type, identity_domain, is_default,
-            created_at, updated_at
+            id, profile_name, environment_name, base_url, auth_type, identity_domain,
+            oauth_client_id, oauth_redirect_uri, oauth_scope,
+            is_default, created_at, updated_at
          ) VALUES (
-            ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
             strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
             strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
          )
@@ -515,7 +766,26 @@ pub fn connection_profile_save_inner(
             environment_name = excluded.environment_name,
             base_url = excluded.base_url,
             auth_type = excluded.auth_type,
+            discovered_auth_endpoint = CASE
+                WHEN connection_profiles.identity_domain != excluded.identity_domain THEN ''
+                ELSE connection_profiles.discovered_auth_endpoint
+            END,
+            discovered_token_endpoint = CASE
+                WHEN connection_profiles.identity_domain != excluded.identity_domain THEN ''
+                ELSE connection_profiles.discovered_token_endpoint
+            END,
+            discovered_issuer = CASE
+                WHEN connection_profiles.identity_domain != excluded.identity_domain THEN ''
+                ELSE connection_profiles.discovered_issuer
+            END,
+            discovered_at = CASE
+                WHEN connection_profiles.identity_domain != excluded.identity_domain THEN ''
+                ELSE connection_profiles.discovered_at
+            END,
             identity_domain = excluded.identity_domain,
+            oauth_client_id = excluded.oauth_client_id,
+            oauth_redirect_uri = excluded.oauth_redirect_uri,
+            oauth_scope = excluded.oauth_scope,
             is_default = excluded.is_default,
             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
         params![
@@ -525,6 +795,9 @@ pub fn connection_profile_save_inner(
             valid.base_url,
             valid.auth_type,
             valid.identity_domain,
+            valid.oauth_client_id,
+            valid.oauth_redirect_uri,
+            valid.oauth_scope,
             default_int,
         ],
     )
@@ -535,28 +808,59 @@ pub fn connection_profile_save_inner(
 
     let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
 
-    conn.query_row(
-        "SELECT id, profile_name, environment_name, base_url, auth_type, identity_domain,
-                is_default, created_at, updated_at
-         FROM connection_profiles
-         WHERE id = ?1",
-        params![valid.id],
-        |row| {
-            let is_default_int: i64 = row.get(6)?;
-            Ok(ConnectionProfileRecord {
-                id: row.get(0)?,
-                profile_name: row.get(1)?,
-                environment_name: row.get(2)?,
-                base_url: row.get(3)?,
-                auth_type: row.get(4)?,
-                identity_domain: row.get(5)?,
-                is_default: is_default_int != 0,
-                created_at: row.get(7)?,
-                updated_at: row.get(8)?,
-            })
-        },
-    )
-    .map_err(|_| "Failed to reload saved connection profile.".to_string())
+    connection_profile_get_inner(conn, &valid.id)?
+        .ok_or_else(|| "Failed to reload saved connection profile.".to_string())
+}
+
+pub fn connection_profile_save_discovery_inner(
+    conn: &Connection,
+    id: &str,
+    auth_endpoint: &str,
+    token_endpoint: &str,
+    issuer: &str,
+    discovered_at: &str,
+) -> Result<ConnectionProfileRecord, String> {
+    let trimmed_id = id.trim();
+    if trimmed_id.is_empty() || trimmed_id.len() > 80 {
+        return Err("Invalid connection profile ID.".to_string());
+    }
+    if !auth_endpoint.starts_with("https://") || !token_endpoint.starts_with("https://") {
+        return Err("Discovered OAuth endpoints must use HTTPS.".to_string());
+    }
+    if contains_forbidden_secret(auth_endpoint)
+        || contains_forbidden_secret(token_endpoint)
+        || contains_forbidden_secret(issuer)
+    {
+        return Err("Discovered metadata contains unexpected credential-like text.".to_string());
+    }
+
+    let affected = conn
+        .execute(
+            "UPDATE connection_profiles
+             SET discovered_auth_endpoint = ?2,
+                 discovered_token_endpoint = ?3,
+                 discovered_issuer = ?4,
+                 discovered_at = ?5,
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+             WHERE id = ?1",
+            params![
+                trimmed_id,
+                auth_endpoint,
+                token_endpoint,
+                issuer,
+                discovered_at,
+            ],
+        )
+        .map_err(|_| "Failed to persist OAuth discovery metadata.".to_string())?;
+
+    if affected == 0 {
+        return Err("Connection profile was not found.".to_string());
+    }
+
+    let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+
+    connection_profile_get_inner(conn, trimmed_id)?
+        .ok_or_else(|| "Failed to reload connection profile after discovery.".to_string())
 }
 
 pub fn connection_profile_delete_inner(conn: &Connection, id: &str) -> Result<bool, String> {
@@ -676,17 +980,17 @@ mod tests {
         let db_path = temp_db_path("init");
         assert!(!db_path.exists());
 
-        // First launch creates database and applies migration v1
+        // First launch creates database and applies migrations v1 & v2
         let (conn1, res1) = init_database_at_path(&db_path).expect("first init failed");
         assert!(db_path.exists());
         assert!(res1.initialized);
-        assert_eq!(res1.schema_version, 1);
+        assert_eq!(res1.schema_version, 2);
         drop(conn1);
 
         // Subsequent launch is idempotent
         let (conn2, res2) = init_database_at_path(&db_path).expect("second init failed");
         assert!(res2.initialized);
-        assert_eq!(res2.schema_version, 1);
+        assert_eq!(res2.schema_version, 2);
         drop(conn2);
 
         cleanup(&db_path);
@@ -731,12 +1035,36 @@ mod tests {
             base_url: "https://example-dev2.fa.ocs.oraclecloud.com/".to_string(),
             auth_type: "OAuth 2.0 Authorization Code + PKCE".to_string(),
             identity_domain: "idcs-demo.identity.oraclecloud.com".to_string(),
+            oauth_client_id: "fusionops_mobile_client".to_string(),
+            oauth_redirect_uri: "http://127.0.0.1:48920/oauth/callback".to_string(),
+            oauth_scope: "urn:opc:resource:fa:instance:rest".to_string(),
             is_default: true,
         };
 
         let saved = connection_profile_save_inner(&mut conn, &profile).unwrap();
         assert_eq!(saved.base_url, "https://example-dev2.fa.ocs.oraclecloud.com");
+        assert_eq!(saved.oauth_client_id, "fusionops_mobile_client");
+        assert_eq!(
+            saved.oauth_redirect_uri,
+            "http://127.0.0.1:48920/oauth/callback"
+        );
+        assert_eq!(saved.oauth_scope, "urn:opc:resource:fa:instance:rest");
         assert!(saved.is_default);
+
+        // Discovery metadata persists safely without secrets
+        let discovered = connection_profile_save_discovery_inner(
+            &conn,
+            "conn-dev2",
+            "https://idcs-demo.identity.oraclecloud.com/oauth2/v1/authorize",
+            "https://idcs-demo.identity.oraclecloud.com/oauth2/v1/token",
+            "https://identity.oraclecloud.com/",
+            "2026-11-30T12:00:00Z",
+        )
+        .unwrap();
+        assert_eq!(
+            discovered.discovered_auth_endpoint,
+            "https://idcs-demo.identity.oraclecloud.com/oauth2/v1/authorize"
+        );
 
         let list = connection_profiles_list_inner(&conn).unwrap();
         assert_eq!(list.len(), 1);
@@ -753,6 +1081,18 @@ mod tests {
             ..profile.clone()
         };
         assert!(connection_profile_save_inner(&mut conn, &embedded_creds).is_err());
+
+        let http_domain = SaveConnectionProfileInput {
+            identity_domain: "http://idcs-demo.identity.oraclecloud.com".to_string(),
+            ..profile.clone()
+        };
+        assert!(connection_profile_save_inner(&mut conn, &http_domain).is_err());
+
+        let non_loopback_redirect = SaveConnectionProfileInput {
+            oauth_redirect_uri: "http://evil.example.com:48920/oauth/callback".to_string(),
+            ..profile.clone()
+        };
+        assert!(connection_profile_save_inner(&mut conn, &non_loopback_redirect).is_err());
 
         // Delete
         let deleted = connection_profile_delete_inner(&conn, "conn-dev2").unwrap();
@@ -833,6 +1173,9 @@ mod tests {
                     base_url: "https://dev2.fa.ocs.oraclecloud.com".to_string(),
                     auth_type: "OAuth 2.0 Authorization Code + PKCE".to_string(),
                     identity_domain: "idcs-dev2.identity.oraclecloud.com".to_string(),
+                    oauth_client_id: "client-1".to_string(),
+                    oauth_redirect_uri: "http://127.0.0.1:48920/oauth/callback".to_string(),
+                    oauth_scope: "scope-1".to_string(),
                     is_default: true,
                 },
             )
@@ -846,6 +1189,9 @@ mod tests {
                     base_url: "https://uat3.fa.ocs.oraclecloud.com".to_string(),
                     auth_type: "OAuth 2.0 Authorization Code + PKCE".to_string(),
                     identity_domain: "idcs-uat3.identity.oraclecloud.com".to_string(),
+                    oauth_client_id: "client-2".to_string(),
+                    oauth_redirect_uri: "http://127.0.0.1:48920/oauth/callback".to_string(),
+                    oauth_scope: "scope-2".to_string(),
                     is_default: false,
                 },
             )
@@ -857,8 +1203,8 @@ mod tests {
             let (mut conn2, _) = init_database_at_path(&db_path).unwrap();
             let loaded = connection_profiles_list_inner(&conn2).unwrap();
             assert_eq!(loaded.len(), 2);
-            assert!(loaded.iter().any(|p| p.id == "conn-1" && p.profile_name == "Fusion DEV2"));
-            assert!(loaded.iter().any(|p| p.id == "conn-2" && p.profile_name == "Fusion UAT3"));
+            assert!(loaded.iter().any(|p| p.id == "conn-1" && p.oauth_client_id == "client-1"));
+            assert!(loaded.iter().any(|p| p.id == "conn-2" && p.oauth_client_id == "client-2"));
 
             connection_profile_save_inner(
                 &mut conn2,
@@ -869,6 +1215,9 @@ mod tests {
                     base_url: "https://prod.fa.ocs.oraclecloud.com".to_string(),
                     auth_type: "OAuth 2.0 Authorization Code + PKCE".to_string(),
                     identity_domain: "idcs-prod.identity.oraclecloud.com".to_string(),
+                    oauth_client_id: "client-3".to_string(),
+                    oauth_redirect_uri: "http://127.0.0.1:48920/oauth/callback".to_string(),
+                    oauth_scope: "scope-3".to_string(),
                     is_default: false,
                 },
             )

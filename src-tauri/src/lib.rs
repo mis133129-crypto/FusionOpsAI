@@ -5,27 +5,36 @@
 //!     -> Tauri IPC (controlled Rust commands)
 //!     -> Local SQLite Persistence (`fusionops.db` in Tauri app data dir)
 //!     -> Local Python Sidecar (stdio JSON Lines managed exclusively by Rust)
-//!     -> [Future Phase 5+] Oracle Fusion REST APIs / Playwright Automation
+//!     -> Oracle Fusion OAuth 2.0 PKCE + Windows Credential Manager + Read-Only REST Client
 //!
 //! Security Boundary:
-//! - No arbitrary SQL execution or shell/process-spawning commands are exposed.
+//! - No arbitrary SQL execution, HTTP proxy, or shell/process-spawning commands are exposed.
 //! - Credentials, OAuth tokens, and sensitive HCM records are never stored in SQLite.
+//! - OAuth tokens are stored exclusively in Windows Credential Manager via `keyring`.
 
 mod db;
+mod oracle_oauth;
+mod oracle_rest;
 mod python_sidecar;
 
 use db::{
     activity_log_add_inner, activity_logs_list_inner, connection_profile_delete_inner,
-    connection_profile_save_inner, connection_profiles_list_inner, init_database_at_path,
-    resolve_database_path, settings_get_all_inner, settings_save_inner, ActivityLogRecord,
-    AddActivityLogInput, AppSettingRecord, CommandResponse, ConnectionProfileRecord, DbInitResult,
-    DbState, SaveConnectionProfileInput,
+    connection_profile_save_inner, connection_profiles_list_inner, get_schema_version_inner,
+    init_database_at_path, resolve_database_path, settings_get_all_inner, settings_save_inner,
+    ActivityLogRecord, AddActivityLogInput, AppSettingRecord, CommandResponse,
+    ConnectionProfileRecord, DbInitResult, DbState, SaveConnectionProfileInput,
 };
+use oracle_oauth::{
+    OracleConnectionTestOutcome, OracleDiscoveryOutcome, OracleOAuthManager,
+    OracleOAuthStatusSummary,
+};
+use oracle_rest::OracleReadOnlyProbe;
 use python_sidecar::{PythonBackendStatus, PythonHealthInfo, PythonSidecarManager};
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, State};
 
 struct SidecarState(Arc<PythonSidecarManager>);
+struct OracleOAuthState(Arc<OracleOAuthManager>);
 
 fn ensure_db_initialized(app: &AppHandle, state: &State<'_, DbState>) -> Result<DbInitResult, String> {
     let mut guard = state
@@ -33,10 +42,11 @@ fn ensure_db_initialized(app: &AppHandle, state: &State<'_, DbState>) -> Result<
         .lock()
         .map_err(|_| "Database state lock unavailable.".to_string())?;
 
-    if guard.is_some() {
+    if let Some(conn) = guard.as_ref() {
+        let schema_version = get_schema_version_inner(conn).unwrap_or(2);
         return Ok(DbInitResult {
             initialized: true,
-            schema_version: 1,
+            schema_version,
             database_name: "fusionops.db".to_string(),
         });
     }
@@ -153,6 +163,7 @@ fn connection_profile_save(
 #[tauri::command]
 fn connection_profile_delete(
     state: State<'_, DbState>,
+    oauth: State<'_, OracleOAuthState>,
     id: String,
 ) -> CommandResponse<bool> {
     let guard = match state.conn.lock() {
@@ -166,7 +177,12 @@ fn connection_profile_delete(
     };
 
     match connection_profile_delete_inner(conn, &id) {
-        Ok(deleted) => CommandResponse::success(deleted),
+        Ok(deleted) => {
+            if deleted {
+                oauth.0.cleanup_deleted_profile(&id);
+            }
+            CommandResponse::success(deleted)
+        }
         Err(err) => CommandResponse::failure(err),
     }
 }
@@ -266,11 +282,80 @@ async fn python_backend_health(
     })
 }
 
+#[tauri::command]
+async fn oracle_oauth_discover(
+    db: State<'_, DbState>,
+    oauth: State<'_, OracleOAuthState>,
+    profile_id: String,
+) -> Result<CommandResponse<OracleDiscoveryOutcome>, String> {
+    let manager = Arc::clone(&oauth.0);
+    Ok(match manager.discover_and_persist(&db, &profile_id).await {
+        Ok(outcome) => CommandResponse::success(outcome),
+        Err(err) => CommandResponse::failure(err),
+    })
+}
+
+#[tauri::command]
+async fn oracle_oauth_start(
+    app: AppHandle,
+    db: State<'_, DbState>,
+    oauth: State<'_, OracleOAuthState>,
+    profile_id: String,
+) -> Result<CommandResponse<OracleOAuthStatusSummary>, String> {
+    let manager = Arc::clone(&oauth.0);
+    Ok(match manager.start_pkce_flow(&app, &db, &profile_id).await {
+        Ok(summary) => CommandResponse::success(summary),
+        Err(err) => CommandResponse::failure(err),
+    })
+}
+
+#[tauri::command]
+fn oracle_oauth_status(
+    db: State<'_, DbState>,
+    oauth: State<'_, OracleOAuthState>,
+    profile_id: String,
+) -> CommandResponse<OracleOAuthStatusSummary> {
+    match oauth.0.get_status(&db, &profile_id) {
+        Ok(summary) => CommandResponse::success(summary),
+        Err(err) => CommandResponse::failure(err),
+    }
+}
+
+#[tauri::command]
+fn oracle_oauth_disconnect(
+    db: State<'_, DbState>,
+    oauth: State<'_, OracleOAuthState>,
+    profile_id: String,
+) -> CommandResponse<OracleOAuthStatusSummary> {
+    match oauth.0.disconnect(&db, &profile_id) {
+        Ok(summary) => CommandResponse::success(summary),
+        Err(err) => CommandResponse::failure(err),
+    }
+}
+
+#[tauri::command]
+async fn oracle_connection_test(
+    db: State<'_, DbState>,
+    oauth: State<'_, OracleOAuthState>,
+    profile_id: String,
+    probe: Option<OracleReadOnlyProbe>,
+) -> Result<CommandResponse<OracleConnectionTestOutcome>, String> {
+    let manager = Arc::clone(&oauth.0);
+    Ok(
+        match manager.test_connection(&db, &profile_id, probe).await {
+            Ok(outcome) => CommandResponse::success(outcome),
+            Err(err) => CommandResponse::failure(err),
+        },
+    )
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
         .manage(DbState::new())
         .manage(SidecarState(Arc::new(PythonSidecarManager::new(None))))
+        .manage(OracleOAuthState(Arc::new(OracleOAuthManager::new())))
         .setup(|app| {
             let state = app.state::<DbState>();
             if let Err(err) = ensure_db_initialized(&app.handle(), &state) {
@@ -297,6 +382,11 @@ pub fn run() {
             python_backend_stop,
             python_backend_status,
             python_backend_health,
+            oracle_oauth_discover,
+            oracle_oauth_start,
+            oracle_oauth_status,
+            oracle_oauth_disconnect,
+            oracle_connection_test,
         ])
         .build(tauri::generate_context!())
         .expect("error while building FusionOps AI desktop application");
@@ -305,6 +395,8 @@ pub fn run() {
         if let tauri::RunEvent::Exit = event {
             let sidecar_state = app_handle.state::<SidecarState>();
             let _ = sidecar_state.0.stop();
+            let oauth_state = app_handle.state::<OracleOAuthState>();
+            oauth_state.0.cancel_all_flows();
         }
     });
 }

@@ -6,6 +6,7 @@ import React, {
   useRef,
   useState,
 } from 'react';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import {
   INITIAL_ACTIVITY_LOGS,
   INITIAL_NOTIFICATIONS,
@@ -15,11 +16,22 @@ import { createActivityLogEntry } from '../services/activityLogService';
 import { detectTauriRuntime } from '../services/backendBridge';
 import { getInitialConnections } from '../services/connectionService';
 import {
+  disconnectOracleOAuth as invokeDisconnectOracleOAuth,
+  discoverOracleOAuth as invokeDiscoverOracleOAuth,
+  getOracleOAuthStatus as invokeGetOracleOAuthStatus,
+  OracleConnectionTestOutcome,
+  OracleOAuthStatusSummary,
+  OracleReadOnlyProbe,
+  startOracleOAuth as invokeStartOracleOAuth,
+  testOracleConnection as invokeTestOracleConnection,
+} from '../services/oracleConnectionService';
+import {
   addActivityLogRecord,
   bootstrapWorkspaceFromSqlite,
   ConnectionMutationResult,
   deleteAndReloadConnectionProfile,
   mapActivityRecordToEntry,
+  mapProfileRecordToConnection,
   saveAndReloadConnectionProfile,
   saveSetting,
 } from '../services/persistenceService';
@@ -42,6 +54,12 @@ import {
 
 export type AppPersistenceMode = 'sqlite' | 'browser-fallback' | 'error';
 export type PythonBackendAction = 'starting' | 'stopping' | 'checking' | null;
+export type OracleProfileAction =
+  | 'discovering'
+  | 'authenticating'
+  | 'testing'
+  | 'disconnecting'
+  | null;
 
 interface AppContextValue {
   theme: ThemeMode;
@@ -84,19 +102,38 @@ interface AppContextValue {
   startPythonBackend: () => Promise<{ ok: boolean; error?: string }>;
   stopPythonBackend: () => Promise<{ ok: boolean; error?: string }>;
   checkPythonBackendHealth: () => Promise<{ ok: boolean; error?: string }>;
+  oracleStatuses: Record<string, OracleOAuthStatusSummary>;
+  oracleActionByProfile: Record<string, OracleProfileAction>;
+  refreshOracleOAuthStatus: (profileId: string) => Promise<void>;
+  discoverOracleOAuth: (
+    profileId: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  startOracleOAuth: (
+    profileId: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  disconnectOracleOAuth: (
+    profileId: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  testOracleConnection: (
+    profileId: string,
+    probe?: OracleReadOnlyProbe
+  ) => Promise<{
+    ok: boolean;
+    data?: OracleConnectionTestOutcome;
+    error?: string;
+  }>;
 }
 
 const AppContext = createContext<AppContextValue | undefined>(undefined);
 
 /**
- * Phase 3 Persistence Boundaries:
+ * Persistence & Security Boundaries:
  * - Tauri Desktop Mode: Theme, workspace layout preferences, user settings,
  *   non-secret Oracle Fusion connection profiles, and audit activity logs are
  *   persisted locally in SQLite (`fusionops.db` under Tauri app data directory).
+ * - OAuth tokens live strictly in Windows Credential Manager via Rust `keyring`.
  * - Browser Preview Mode: Falls back cleanly to Demo Mode fixtures in memory
  *   and non-sensitive UI preferences in Browser Local Storage.
- * - Security Rule: Passwords, client secrets, OAuth tokens, private keys, and
- *   imported HCM employee records are NEVER stored in SQLite or Local Storage.
  */
 const THEME_STORAGE_KEY = 'fusionops_theme';
 const SIDEBAR_STORAGE_KEY = 'fusionops_sidebar_collapsed';
@@ -122,7 +159,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   });
 
-  const [expandedGroups, setExpandedGroups] = useState<Record<'scm' | 'hcm', boolean>>(() => {
+  const [expandedGroups, setExpandedGroups] = useState<
+    Record<'scm' | 'hcm', boolean>
+  >(() => {
     try {
       const saved = localStorage.getItem(GROUPS_STORAGE_KEY);
       if (saved) {
@@ -158,8 +197,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     default_ai_context: 'General',
     activity_log_limit: '200',
   });
-  const [pythonBackendStatus, setPythonBackendStatus] = useState<PythonBackendStatus>(
-    () =>
+  const [pythonBackendStatus, setPythonBackendStatus] =
+    useState<PythonBackendStatus>(() =>
       isTauri
         ? {
             ...DEFAULT_UNAVAILABLE_PYTHON_STATUS,
@@ -168,15 +207,60 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             lastError: null,
           }
         : DEFAULT_UNAVAILABLE_PYTHON_STATUS
-  );
-  const [pythonBackendLoading, setPythonBackendLoading] = useState<boolean>(false);
+    );
+  const [pythonBackendLoading, setPythonBackendLoading] =
+    useState<boolean>(false);
   const [pythonBackendAction, setPythonBackendAction] =
     useState<PythonBackendAction>(null);
-  const [pythonBackendError, setPythonBackendError] = useState<string | null>(null);
+  const [pythonBackendError, setPythonBackendError] = useState<string | null>(
+    null
+  );
+
+  const [oracleStatuses, setOracleStatuses] = useState<
+    Record<string, OracleOAuthStatusSummary>
+  >({});
+  const [oracleActionByProfile, setOracleActionByProfile] = useState<
+    Record<string, OracleProfileAction>
+  >({});
 
   const hydratedFromSqliteRef = useRef(false);
   const sqliteReadyRef = useRef(false);
   const bootstrapPromiseRef = useRef<Promise<boolean> | null>(null);
+  const connectionsRef = useRef<FusionConnection[]>(connections);
+  connectionsRef.current = connections;
+
+  const applyOracleStatusSummary = useCallback(
+    (summary: OracleOAuthStatusSummary) => {
+      setOracleStatuses((prev) => ({
+        ...prev,
+        [summary.profileId]: summary,
+      }));
+      setConnections((prev) =>
+        prev.map((conn) =>
+          conn.id === summary.profileId
+            ? {
+                ...conn,
+                status: summary.status,
+                lastTestedAt: summary.lastCheckedAt ?? conn.lastTestedAt,
+                lastTestMessage: summary.lastMessage,
+                discoveredAuthEndpoint:
+                  summary.discoveredAuthEndpoint ??
+                  conn.discoveredAuthEndpoint ??
+                  '',
+                discoveredTokenEndpoint:
+                  summary.discoveredTokenEndpoint ??
+                  conn.discoveredTokenEndpoint ??
+                  '',
+                discoveredIssuer:
+                  summary.discoveredIssuer ?? conn.discoveredIssuer ?? '',
+                discoveredAt: summary.discoveredAt ?? conn.discoveredAt ?? '',
+              }
+            : conn
+        )
+      );
+    },
+    []
+  );
 
   const persistSettingToSqlite = useCallback(
     async (key: string, value: string): Promise<boolean> => {
@@ -201,6 +285,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [isTauri]
   );
 
+  const refreshOracleOAuthStatus = useCallback(
+    async (profileId: string) => {
+      if (!isTauri) return;
+      const res = await invokeGetOracleOAuthStatus(profileId);
+      if (res.ok && res.data) {
+        applyOracleStatusSummary(res.data);
+      }
+    },
+    [isTauri, applyOracleStatusSummary]
+  );
+
   useEffect(() => {
     if (!isTauri) {
       setPersistenceMode('browser-fallback');
@@ -212,7 +307,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     let cancelled = false;
 
     const runBootstrap = async (): Promise<boolean> => {
-      const result = await bootstrapWorkspaceFromSqlite(getInitialConnections());
+      const result = await bootstrapWorkspaceFromSqlite(
+        getInitialConnections()
+      );
       if (cancelled) return false;
 
       if (!result.ok) {
@@ -257,9 +354,24 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         ...settingsMap,
       }));
 
-      setConnections(result.connections ?? []);
+      const loadedConnections = result.connections ?? [];
+      setConnections(loadedConnections);
       setActivityLogs(result.activityLogs ?? []);
       hydratedFromSqliteRef.current = true;
+
+      if (loadedConnections.length > 0) {
+        const statusResults = await Promise.all(
+          loadedConnections.map((c) => invokeGetOracleOAuthStatus(c.id))
+        );
+        if (!cancelled) {
+          for (const sr of statusResults) {
+            if (sr.ok && sr.data) {
+              applyOracleStatusSummary(sr.data);
+            }
+          }
+        }
+      }
+
       return true;
     };
 
@@ -268,7 +380,105 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return () => {
       cancelled = true;
     };
-  }, [isTauri]);
+  }, [isTauri, applyOracleStatusSummary]);
+
+  const addActivityLog = useCallback(
+    (module: string, action: string, result: ActivityResult, details: string) => {
+      if (isTauri) {
+        const persistLog = async () => {
+          if (bootstrapPromiseRef.current) {
+            await bootstrapPromiseRef.current;
+          }
+          if (!sqliteReadyRef.current) {
+            setPersistenceError(
+              'Local SQLite database is unavailable; activity log could not be persisted.'
+            );
+            return;
+          }
+          const res = await addActivityLogRecord({
+            moduleName: module,
+            actionType: action,
+            status: result,
+            description: details,
+          });
+          if (!res.ok || !res.data) {
+            setPersistenceError(
+              res.error || 'Failed to persist activity log to local SQLite.'
+            );
+            return;
+          }
+          const persistedEntry = mapActivityRecordToEntry(res.data);
+          setActivityLogs((prev) => [persistedEntry, ...prev]);
+        };
+        void persistLog();
+        return;
+      }
+
+      const entry = createActivityLogEntry(module, action, result, details);
+      setActivityLogs((prev) => [entry, ...prev]);
+    },
+    [isTauri]
+  );
+
+  // Listen for asynchronous OAuth PKCE callback completion events emitted by Rust
+  useEffect(() => {
+    if (!isTauri) return;
+    let unlisten: UnlistenFn | null = null;
+    let disposed = false;
+
+    void listen<OracleOAuthStatusSummary>(
+      'oracle-oauth-status-updated',
+      (event) => {
+        if (disposed || !event.payload) return;
+        const summary = event.payload;
+        applyOracleStatusSummary(summary);
+        setOracleActionByProfile((prev) => ({
+          ...prev,
+          [summary.profileId]: null,
+        }));
+
+        const targetName =
+          connectionsRef.current.find((c) => c.id === summary.profileId)
+            ?.environmentName ?? summary.profileId;
+
+        if (summary.status === 'Authenticated') {
+          addActivityLog(
+            'Oracle OAuth',
+            'OAuth PKCE Login Completed',
+            'Success',
+            `Authenticated "${targetName}" via PKCE and stored session credentials in Windows Credential Manager.`
+          );
+        } else if (summary.status === 'Access Denied') {
+          addActivityLog(
+            'Oracle OAuth',
+            'OAuth PKCE Login Denied',
+            'Warning',
+            `Oracle authentication was denied or cancelled for "${targetName}".`
+          );
+        } else if (summary.status === 'Error') {
+          addActivityLog(
+            'Oracle OAuth',
+            'OAuth PKCE Login Failed',
+            'Warning',
+            `Authentication error for "${targetName}": ${summary.lastMessage}`
+          );
+        }
+      }
+    ).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+
+    return () => {
+      disposed = true;
+      if (unlisten) {
+        unlisten();
+      }
+    };
+  }, [isTauri, applyOracleStatusSummary, addActivityLog]);
 
   const refreshPythonBackendStatus = useCallback(async () => {
     if (!isTauri) {
@@ -345,7 +555,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         // ignore
       }
     } else if (hydratedFromSqliteRef.current && sqliteReady) {
-      void persistSettingToSqlite('sidebar_collapsed', String(sidebarCollapsed));
+      void persistSettingToSqlite(
+        'sidebar_collapsed',
+        String(sidebarCollapsed)
+      );
     }
   }, [sidebarCollapsed, isTauri, sqliteReady, persistSettingToSqlite]);
 
@@ -395,44 +608,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  const addActivityLog = useCallback(
-    (module: string, action: string, result: ActivityResult, details: string) => {
-      if (isTauri) {
-        const persistLog = async () => {
-          if (bootstrapPromiseRef.current) {
-            await bootstrapPromiseRef.current;
-          }
-          if (!sqliteReadyRef.current) {
-            setPersistenceError(
-              'Local SQLite database is unavailable; activity log could not be persisted.'
-            );
-            return;
-          }
-          const res = await addActivityLogRecord({
-            moduleName: module,
-            actionType: action,
-            status: result,
-            description: details,
-          });
-          if (!res.ok || !res.data) {
-            setPersistenceError(
-              res.error || 'Failed to persist activity log to local SQLite.'
-            );
-            return;
-          }
-          const persistedEntry = mapActivityRecordToEntry(res.data);
-          setActivityLogs((prev) => [persistedEntry, ...prev]);
-        };
-        void persistLog();
-        return;
-      }
-
-      const entry = createActivityLogEntry(module, action, result, details);
-      setActivityLogs((prev) => [entry, ...prev]);
-    },
-    [isTauri]
-  );
-
   const saveConnection = useCallback(
     async (
       conn: FusionConnection,
@@ -460,6 +635,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
         setConnections(result.connections);
         setPersistenceError(null);
+        await Promise.all(
+          result.connections.map((c) => refreshOracleOAuthStatus(c.id))
+        );
         return result;
       }
 
@@ -472,7 +650,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       });
       return { ok: true };
     },
-    [isTauri]
+    [isTauri, refreshOracleOAuthStatus]
   );
 
   const deleteConnection = useCallback(
@@ -498,6 +676,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         }
 
         setConnections(result.connections);
+        setOracleStatuses((prev) => {
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
         setPersistenceError(null);
         return result;
       }
@@ -506,6 +689,178 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       return { ok: true };
     },
     [isTauri]
+  );
+
+  const discoverOracleOAuth = useCallback(
+    async (profileId: string): Promise<{ ok: boolean; error?: string }> => {
+      const targetName =
+        connectionsRef.current.find((c) => c.id === profileId)
+          ?.environmentName ?? profileId;
+
+      setOracleActionByProfile((prev) => ({
+        ...prev,
+        [profileId]: 'discovering',
+      }));
+      try {
+        const res = await invokeDiscoverOracleOAuth(profileId);
+        if (!res.ok || !res.data) {
+          await refreshOracleOAuthStatus(profileId);
+          const errMsg = res.error || 'OAuth metadata discovery failed.';
+          if (isTauri && sqliteReadyRef.current) {
+            addActivityLog(
+              'Oracle OAuth',
+              'OAuth Discovery Failed',
+              'Warning',
+              `Discovery failed for "${targetName}": ${errMsg}`
+            );
+          }
+          return { ok: false, error: errMsg };
+        }
+
+        const mapped = mapProfileRecordToConnection(res.data.profile);
+        setConnections((prev) =>
+          prev.map((c) => (c.id === profileId ? { ...c, ...mapped } : c))
+        );
+        applyOracleStatusSummary(res.data.status);
+
+        if (isTauri && sqliteReadyRef.current) {
+          addActivityLog(
+            'Oracle OAuth',
+            'OAuth Metadata Discovered',
+            'Success',
+            `Discovered authorization and token endpoints for "${targetName}" via /.well-known/idcs-configuration.`
+          );
+        }
+        return { ok: true };
+      } finally {
+        setOracleActionByProfile((prev) => ({ ...prev, [profileId]: null }));
+      }
+    },
+    [isTauri, addActivityLog, applyOracleStatusSummary, refreshOracleOAuthStatus]
+  );
+
+  const startOracleOAuth = useCallback(
+    async (profileId: string): Promise<{ ok: boolean; error?: string }> => {
+      const targetName =
+        connectionsRef.current.find((c) => c.id === profileId)
+          ?.environmentName ?? profileId;
+
+      setOracleActionByProfile((prev) => ({
+        ...prev,
+        [profileId]: 'authenticating',
+      }));
+      const res = await invokeStartOracleOAuth(profileId);
+      if (!res.ok || !res.data) {
+        setOracleActionByProfile((prev) => ({ ...prev, [profileId]: null }));
+        await refreshOracleOAuthStatus(profileId);
+        const errMsg = res.error || 'Unable to start Oracle OAuth PKCE flow.';
+        if (isTauri && sqliteReadyRef.current) {
+          addActivityLog(
+            'Oracle OAuth',
+            'OAuth PKCE Flow Error',
+            'Warning',
+            `Could not initiate browser sign-in for "${targetName}": ${errMsg}`
+          );
+        }
+        return { ok: false, error: errMsg };
+      }
+
+      applyOracleStatusSummary(res.data);
+      if (isTauri && sqliteReadyRef.current) {
+        addActivityLog(
+          'Oracle OAuth',
+          'Started OAuth PKCE Login',
+          'Info',
+          `Launched system browser for Oracle Identity Domain PKCE sign-in on "${targetName}".`
+        );
+      }
+      return { ok: true };
+    },
+    [isTauri, addActivityLog, applyOracleStatusSummary, refreshOracleOAuthStatus]
+  );
+
+  const disconnectOracleOAuth = useCallback(
+    async (profileId: string): Promise<{ ok: boolean; error?: string }> => {
+      const targetName =
+        connectionsRef.current.find((c) => c.id === profileId)
+          ?.environmentName ?? profileId;
+
+      setOracleActionByProfile((prev) => ({
+        ...prev,
+        [profileId]: 'disconnecting',
+      }));
+      try {
+        const res = await invokeDisconnectOracleOAuth(profileId);
+        if (!res.ok || !res.data) {
+          const errMsg = res.error || 'Failed to disconnect Oracle session.';
+          return { ok: false, error: errMsg };
+        }
+        applyOracleStatusSummary(res.data);
+        if (isTauri && sqliteReadyRef.current) {
+          addActivityLog(
+            'Oracle OAuth',
+            'Disconnected Oracle Session',
+            'Info',
+            `Cleared stored OAuth credentials from Windows Credential Manager for "${targetName}".`
+          );
+        }
+        return { ok: true };
+      } finally {
+        setOracleActionByProfile((prev) => ({ ...prev, [profileId]: null }));
+      }
+    },
+    [isTauri, addActivityLog, applyOracleStatusSummary]
+  );
+
+  const testOracleConnection = useCallback(
+    async (
+      profileId: string,
+      probe?: OracleReadOnlyProbe
+    ): Promise<{
+      ok: boolean;
+      data?: OracleConnectionTestOutcome;
+      error?: string;
+    }> => {
+      const targetName =
+        connectionsRef.current.find((c) => c.id === profileId)
+          ?.environmentName ?? profileId;
+
+      setOracleActionByProfile((prev) => ({
+        ...prev,
+        [profileId]: 'testing',
+      }));
+      try {
+        const res = await invokeTestOracleConnection(profileId, probe);
+        if (!res.ok || !res.data) {
+          await refreshOracleOAuthStatus(profileId);
+          const errMsg = res.error || 'Oracle REST connection test failed.';
+          if (isTauri && sqliteReadyRef.current) {
+            addActivityLog(
+              'Oracle REST',
+              'Connection Test Failed',
+              'Warning',
+              `Read-only connection test failed for "${targetName}": ${errMsg}`
+            );
+          }
+          return { ok: false, error: errMsg };
+        }
+
+        applyOracleStatusSummary(res.data.status);
+        const connected = res.data.status.status === 'Connected';
+        if (isTauri && sqliteReadyRef.current) {
+          addActivityLog(
+            'Oracle REST',
+            connected ? 'Connection Test Passed' : 'Connection Test Completed',
+            connected ? 'Success' : 'Warning',
+            `${targetName}: GET ${res.data.probeEndpoint} -> HTTP ${res.data.httpStatus ?? 'N/A'} (${res.data.status.status})`
+          );
+        }
+        return { ok: true, data: res.data };
+      } finally {
+        setOracleActionByProfile((prev) => ({ ...prev, [profileId]: null }));
+      }
+    },
+    [isTauri, addActivityLog, applyOracleStatusSummary, refreshOracleOAuthStatus]
   );
 
   const updateUserSetting = useCallback(
@@ -548,7 +903,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     error?: string;
   }> => {
     if (!isTauri) {
-      const msg = 'Local Python backend requires the Tauri Windows desktop runtime.';
+      const msg =
+        'Local Python backend requires the Tauri Windows desktop runtime.';
       setPythonBackendError(msg);
       return { ok: false, error: msg };
     }
@@ -599,7 +955,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     error?: string;
   }> => {
     if (!isTauri) {
-      const msg = 'Local Python backend is not active in Browser Preview mode.';
+      const msg =
+        'Local Python backend is not active in Browser Preview mode.';
       setPythonBackendError(msg);
       return { ok: false, error: msg };
     }
@@ -637,7 +994,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     error?: string;
   }> => {
     if (!isTauri) {
-      const msg = 'Local Python backend health check requires the Tauri desktop shell.';
+      const msg =
+        'Local Python backend health check requires the Tauri desktop shell.';
       setPythonBackendError(msg);
       return { ok: false, error: msg };
     }
@@ -732,6 +1090,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         startPythonBackend,
         stopPythonBackend,
         checkPythonBackendHealth,
+        oracleStatuses,
+        oracleActionByProfile,
+        refreshOracleOAuthStatus,
+        discoverOracleOAuth,
+        startOracleOAuth,
+        disconnectOracleOAuth,
+        testOracleConnection,
       }}
     >
       {children}

@@ -23,7 +23,22 @@ export interface RouteMeta {
   description: string;
 }
 
-export type FusionConnectionStatus = 'Disconnected' | 'Mock Validated' | 'Error';
+export type OracleConnectionLifecycleStatus =
+  | 'Not Configured'
+  | 'Configuration Invalid'
+  | 'OAuth Discovery Failed'
+  | 'Ready to Authenticate'
+  | 'Authenticating'
+  | 'Authenticated'
+  | 'Connected'
+  | 'Authentication Expired'
+  | 'Access Denied'
+  | 'Disconnected'
+  | 'Error';
+
+export type FusionConnectionStatus =
+  | OracleConnectionLifecycleStatus
+  | 'Mock Validated';
 
 export type AuthMethod =
   | 'OAuth 2.0 Authorization Code + PKCE'
@@ -40,6 +55,12 @@ export interface FusionConnection {
   lastTestedAt: string | null;
   lastTestMessage: string | null;
   pkceRedirectUri: string;
+  oauthClientId?: string;
+  oauthScope?: string;
+  discoveredAuthEndpoint?: string;
+  discoveredTokenEndpoint?: string;
+  discoveredIssuer?: string;
+  discoveredAt?: string;
   notes?: string;
 }
 
