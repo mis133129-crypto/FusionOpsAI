@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Least-privilege capability for the FusionOps AI main desktop window. Grants core window behavior only; filesystem, shell, process, and HTTP permissions are intentionally disabled.",
+  "windows": ["main"],
+  "permissions": [
+    "core:default"
+  ]
+}
